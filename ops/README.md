@@ -1,0 +1,21 @@
+# FTL Nav shared Linux operations
+
+This library is used by Outpost and Hub. Its configuration is local to each deployment. Federation v1 schemas and transport stay in the parent crate.
+
+## Local layout
+
+- `$XDG_CONFIG_HOME/ftlnav/setup.toml` contains optional defaults for each product.
+- `$XDG_CONFIG_HOME/ftlnav/profiles/<instance>.toml` contains instance overrides. The CLI can also select a profile file explicitly.
+- `$XDG_STATE_HOME/ftlnav-{outpost,hub}/<instance>` keeps private state for one instance. The default instance name is `default`.
+- `$XDG_CACHE_HOME/ftlnav/cores` caches verified Outpost core releases.
+- Existing instance directories are discovered at their previous locations. When both old and new locations contain the same instance, select its state with `--data-dir`.
+
+Unset XDG variables use `~/.config`, `~/.local/state` and `~/.cache`. Explicit CLI settings override profiles and setup defaults. Both files use TOML data tables under `[outpost.init]`, `[hub.init]`, `[outpost.cert]` and `[hub.cert]`. Provider variables refer to absolute, owner-only files. Relative XDG environment overrides fall back to standard paths.
+
+## Certificate backend
+
+Lego 5.8.1 is downloaded from its official Linux amd64 release and verified against a compiled SHA-256. DNS-01 monitors the authoritative name servers and the configured public resolvers. Cloudflare accepts a zone-scoped DNS edit token plus an optional separate zone read token. The backend uses its scoped challenge cleanup. Other supported Lego DNS providers may read credential values through their documented `_FILE` bindings. For HTTP-01, provide a listener that can receive the CA's inbound public port 80 challenge. Network and firewall setup are operator managed.
+
+Each instance stores a separate ACME directory for staging and production. Staging requires the staging CA trust bundle. External PEM import supports an operator-managed issuer and manual DNS-01. Issued and imported pairs are checked with OpenSSL for domain or IP SAN, trust, validity and matching keys. The validated certificate and key switch together. The user timer renews through the pinned backend and restarts the managed instance only when certificate material changes.
+
+Official component references [Lego v5.8.1](https://github.com/go-acme/lego/releases/tag/v5.8.1), [Cloudflare DNS provider](https://go-acme.github.io/lego/dns/cloudflare/), [Hysteria2 v2.14.0](https://github.com/apernet/hysteria/releases/tag/app/v2.14.0), and [Xray v26.11.9](https://github.com/XTLS/Xray-core/releases/tag/v26.11.9). Components are downloaded at runtime under their upstream licenses.
