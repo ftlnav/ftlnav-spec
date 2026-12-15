@@ -41,6 +41,12 @@ stateDiagram-v2
 - A locally revoked Outpost pair sends `terminated: true` only after rejecting its former credentials. A Hub receiving this on an active, suspended, or revoked pair records terminal revocation, ignores grant, catalog, and authorization reports on that limited path, returns a revoked response with an empty desired list, and disables the bearer. `activate` and `terminated` cannot both be true.
 - Default sync interval is 15 seconds. Retry with bounded jittered backoff, at most 60 seconds. Size and time limits apply. Failure preserves only still-valid, locally authorized state. Expiry runs without the network. Use persistent revisions, generations, and tombstones after restart. A restored database whose freshness cannot be verified must deny access and synchronize before reopening authorization. Reject implausible clock skew rather than extending expiry.
 
+## REALITY client parameters
+
+The first-flight VLESS+REALITY profile uses the upstream TCP transport and the Xray flow token **xtls-rprx-vision**. The Outpost applies that flow when registering a VLESS account. The Hub emits the same flow in Mihomo profiles. For the first-flight Xray v26.11.9 and Mihomo v1.19.35 pairing, the profile sets **support-x25519mlkem768** to true under **reality-opts**. Authenticated forwarding still requires the issued UUID, the endpoint's REALITY public parameters, and the validated TLS server name.
+
+The flow and Mihomo capability are implied by the v1 VLESS+REALITY configuration for this pair of upstream versions. Pairing, grant and authorization JSON fields stay the same.
+
 ## Subscription and rules
 
 A publication belongs to one logical device and only the required grants, endpoints, rule sets and policy. Store the random subscription token by digest. Rotation of the URL does not rotate proxy credentials. A retired URL immediately loses subscription and rule access. Cached configurations remain usable only while their underlying data-plane credentials are accepted. Pausing and permanent revocation stop distribution immediately; expose data-plane confirmation independently.
