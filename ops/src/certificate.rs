@@ -1,0 +1,531 @@
+use crate::{artifact::LEGO, instance::Layout, lifecycle::Services, private};
+use anyhow::{Context, Result, bail, ensure};
+use fs2::FileExt;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    net::SocketAddr,
+    os::unix::fs::{OpenOptionsExt, symlink},
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+use tokio::process::Command;
+
+const KEY_LIMIT: u64 = 128 * 1024;
+const CERT_LIMIT: u64 = 512 * 1024;
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Method {
+    Dns,
+    Http,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Options {
+    pub method: Option<Method>,
+    pub domain: Option<String>,
+    pub email: Option<String>,
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub secret_files: BTreeMap<String, PathBuf>,
+    pub http_address: Option<SocketAddr>,
+    pub trust_ca: Option<PathBuf>,
+    pub directory: Option<String>,
+    pub directory_ca: Option<PathBuf>,
+    #[serde(default)]
+    pub staging: bool,
+    #[serde(default)]
+    pub accept_terms: bool,
+}
+
+#[derive(Clone, Serialize)]
+pub struct Paths {
+    pub certificate: PathBuf,
+    pub key: PathBuf,
+    pub trust_ca: Option<PathBuf>,
+}
+
+pub struct Certificates<'a> {
+    layout: &'a Layout,
+    root: PathBuf,
+}
+
+impl<'a> Certificates<'a> {
+    pub fn new(layout: &'a Layout) -> Self {
+        Self {
+            layout,
+            root: layout.state.join("certificates"),
+        }
+    }
+
+    pub fn retained_options(&self) -> Result<Options> {
+        let raw = private::read_secret(&self.root.join("acme.toml"), CERT_LIMIT)?;
+        toml::from_str(&raw).map_err(|_| anyhow::anyhow!("invalid stored ACME settings"))
+    }
+
+    pub fn managed_paths(&self) -> Paths {
+        let active = self.root.join("active");
+        Paths {
+            certificate: active.join("fullchain.pem"),
+            key: active.join("privkey.pem"),
+            trust_ca: active
+                .join("ca.pem")
+                .is_file()
+                .then(|| active.join("ca.pem")),
+        }
+    }
+
+    pub async fn import(
+        &self,
+        cert: &Path,
+        key: &Path,
+        ca: Option<&Path>,
+        host: &str,
+        reload: bool,
+    ) -> Result<Paths> {
+        validate_domain(host)?;
+        let _lock = self.lock()?;
+        self.publish(cert, key, ca, host, reload).await
+    }
+
+    pub async fn obtain(&self, input: &Options, renew: bool, reload: bool) -> Result<Paths> {
+        let method = input
+            .method
+            .context("choose DNS-01 or HTTP-01 in the certificate profile")?;
+        let domain = input.domain.as_deref().context("ACME domain is required")?;
+        validate_domain(domain)?;
+        let email = input
+            .email
+            .as_deref()
+            .context("ACME contact email is required")?;
+        ensure!(
+            email.contains('@')
+                && email.len() <= 254
+                && !email.chars().any(|c| c.is_control() || c.is_whitespace()),
+            "invalid ACME contact email"
+        );
+        ensure!(
+            input.accept_terms,
+            "record acceptance of the CA terms in the certificate profile"
+        );
+        ensure!(
+            !input.staging || input.trust_ca.is_some(),
+            "staging requires an explicit staging trust bundle"
+        );
+        if let Some(ca) = &input.trust_ca {
+            ensure!(
+                ca.is_absolute() && ca.is_file(),
+                "ACME trust bundle must be an absolute file path"
+            );
+        }
+        let (directory, namespace) = acme_directory(input)?;
+        let _lock = self.lock()?;
+        let acme = self.root.join(namespace);
+        private::private_dir(&acme)?;
+        let lego = LEGO.install(&self.root.join("tools"), None).await?;
+        let mut command = Command::new(lego);
+        command
+            .arg("run")
+            .env_clear()
+            .env("HOME", &acme)
+            .env("PATH", "/usr/bin:/bin")
+            .arg("--path")
+            .arg(&acme)
+            .arg("--email")
+            .arg(email)
+            .arg("--domains")
+            .arg(domain)
+            .arg("--accept-tos")
+            .args([
+                "--key-type",
+                "EC256",
+                "--http-timeout",
+                "15",
+                "--overall-request-limit",
+                "18",
+                "--no-random-sleep",
+            ])
+            .arg("--server")
+            .arg(directory);
+        if let Some(path) = &input.directory_ca {
+            ensure!(
+                path.is_absolute() && path.is_file(),
+                "the ACME directory CA must be an absolute file path"
+            );
+            command.env("LEGO_CA_CERTIFICATES", path);
+        }
+        let mut limit = Duration::from_secs(180);
+        match method {
+            Method::Dns => {
+                let provider = input
+                    .provider
+                    .as_deref()
+                    .context("choose a supported Lego DNS provider")?;
+                let files = provider_secrets(provider, &input.secret_files)?;
+                command
+                    .arg("--dns")
+                    .arg(provider)
+                    .args(["--dns.resolvers", "1.1.1.1:53,8.8.8.8:53"]);
+                for (name, path) in files {
+                    command.env(format!("{name}_FILE"), path);
+                }
+                if provider == "cloudflare" {
+                    // Unpublished names can be negatively cached for half an hour.
+                    command
+                        .env("CLOUDFLARE_PROPAGATION_TIMEOUT", "1920")
+                        .env("CLOUDFLARE_POLLING_INTERVAL", "10");
+                    limit = Duration::from_secs(2100);
+                } else {
+                    limit = Duration::from_secs(900);
+                }
+            }
+            Method::Http => {
+                ensure!(
+                    input.secret_files.is_empty(),
+                    "HTTP-01 does not need DNS credentials"
+                );
+                let address = input
+                    .http_address
+                    .context("set the authorized HTTP-01 bind address")?;
+                ensure!(
+                    address.port() != 0,
+                    "HTTP-01 requires a concrete listener port"
+                );
+                command
+                    .arg("--http")
+                    .arg("--http.address")
+                    .arg(address.to_string());
+            }
+        }
+        let leaf = acme.join("certificates").join(format!("{domain}.crt"));
+        let key = acme.join("certificates").join(format!("{domain}.key"));
+        ensure!(
+            !renew || (leaf.is_file() && key.is_file()),
+            "retained ACME certificate files are missing; run cert issue explicitly"
+        );
+        // Backend diagnostics can include API response bodies. Keep them out of service logs.
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let status = tokio::time::timeout(limit, command.status())
+            .await.context("ACME backend timed out; verify the isolated challenge and its cleanup before retrying")?
+            .context("start the pinned ACME backend")?;
+        ensure!(
+            status.success(),
+            "ACME attempt failed; check challenge reachability, DNS token scope and CA rate limits"
+        );
+        let result = self
+            .publish(&leaf, &key, input.trust_ca.as_deref(), domain, reload)
+            .await?;
+        private::atomic(
+            &self.root.join("acme.toml"),
+            toml::to_string(input)?.as_bytes(),
+            0o600,
+        )?;
+        Ok(result)
+    }
+
+    pub async fn install_timer(&self) -> Result<String> {
+        self.retained_options()?;
+        self.managed_paths()
+            .certificate
+            .is_file()
+            .then_some(())
+            .context("issue a certificate before scheduling renewal")?;
+        Services::new(self.layout)?.install_renewal().await
+    }
+
+    async fn publish(
+        &self,
+        cert: &Path,
+        key: &Path,
+        ca: Option<&Path>,
+        host: &str,
+        reload: bool,
+    ) -> Result<Paths> {
+        let old_paths = self.managed_paths();
+        let cert_bytes = bounded(cert, CERT_LIMIT)?;
+        let key_bytes = bounded(key, KEY_LIMIT)?;
+        let ca_bytes = ca.map(|path| bounded(path, CERT_LIMIT)).transpose()?;
+        if bounded(&old_paths.certificate, CERT_LIMIT).ok().as_ref() == Some(&cert_bytes)
+            && bounded(&old_paths.key, KEY_LIMIT).ok().as_ref() == Some(&key_bytes)
+            && old_paths
+                .trust_ca
+                .as_ref()
+                .and_then(|path| bounded(path, CERT_LIMIT).ok())
+                == ca_bytes
+        {
+            verify(
+                &old_paths.certificate,
+                &old_paths.key,
+                old_paths.trust_ca.as_deref(),
+                host,
+            )
+            .await?;
+            return Ok(old_paths);
+        }
+        let staging = tempfile::Builder::new()
+            .prefix("generation-")
+            .tempdir_in(&self.root)?;
+        let root = staging.path();
+        let next = Paths {
+            certificate: root.join("fullchain.pem"),
+            key: root.join("privkey.pem"),
+            trust_ca: ca_bytes.as_ref().map(|_| root.join("ca.pem")),
+        };
+        private::atomic(&next.certificate, &cert_bytes, 0o600)?;
+        private::atomic(&next.key, &key_bytes, 0o600)?;
+        if let (Some(path), Some(contents)) = (&next.trust_ca, &ca_bytes) {
+            private::atomic(path, contents, 0o600)?;
+        }
+        verify(&next.certificate, &next.key, next.trust_ca.as_deref(), host).await?;
+        let services = Services::new(self.layout)?;
+        let _maintenance = reload.then(|| services.lock()).transpose()?;
+        let running = reload && services.status().await?.active == Some(true);
+        let active = self.root.join("active");
+        let previous = match fs::read_link(&active) {
+            Ok(path) => Some(path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error).context("read active certificate generation"),
+        };
+        let retained = staging.keep();
+        let generation = retained
+            .file_name()
+            .context("unexpected certificate storage")?;
+        switch(&self.root, Path::new(generation))?;
+        if running && let Err(reason) = services.restart().await {
+            match previous {
+                Some(prior) => switch(&self.root, &prior)?,
+                None => fs::remove_file(&active)?,
+            }
+            services
+                .restart()
+                .await
+                .context("service failed with both candidate and previous certificate material")?;
+            bail!("certificate activation rolled back: {reason}");
+        }
+        Ok(self.managed_paths())
+    }
+
+    fn lock(&self) -> Result<File> {
+        private::private_dir(&self.layout.state)?;
+        private::private_dir(&self.root)?;
+        let path = self.root.join("certificate.lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)?;
+        private::owned(&path, &file.metadata()?)?;
+        FileExt::try_lock_exclusive(&file)
+            .context("another operation is managing this certificate")?;
+        Ok(file)
+    }
+}
+
+fn acme_directory(options: &Options) -> Result<(String, String)> {
+    use sha2::{Digest, Sha256};
+    if let Some(directory) = &options.directory {
+        let url = reqwest::Url::parse(directory).context("invalid ACME directory URL")?;
+        ensure!(
+            url.scheme() == "https"
+                && url.host().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none(),
+            "the ACME directory must be HTTPS without credentials, query or fragment"
+        );
+        let digest = hex::encode(Sha256::digest(url.as_str().as_bytes()));
+        return Ok((url.to_string(), format!("directory-{}", &digest[..24])));
+    }
+    let (endpoint, namespace) = if options.staging {
+        (
+            "https://acme-staging-v02.api.letsencrypt.org/directory",
+            "staging",
+        )
+    } else {
+        (
+            "https://acme-v02.api.letsencrypt.org/directory",
+            "production",
+        )
+    };
+    Ok((endpoint.to_owned(), namespace.to_owned()))
+}
+
+fn provider_secrets(
+    provider: &str,
+    files: &BTreeMap<String, PathBuf>,
+) -> Result<BTreeMap<String, PathBuf>> {
+    ensure!(
+        !provider.is_empty()
+            && provider != "exec"
+            && provider != "manual"
+            && provider.bytes().all(|byte| byte.is_ascii_lowercase()
+                || byte.is_ascii_digit()
+                || byte == b'-'
+                || byte == b'_'),
+        "use a supported DNS provider; for manual DNS use external PEM import"
+    );
+    if provider == "cloudflare" {
+        ensure!(
+            files.contains_key("CLOUDFLARE_DNS_API_TOKEN")
+                && files.keys().all(|name| matches!(
+                    name.as_str(),
+                    "CLOUDFLARE_DNS_API_TOKEN" | "CLOUDFLARE_ZONE_API_TOKEN"
+                )),
+            "Cloudflare requires scoped DNS and optional Zone tokens supplied in private files"
+        );
+    }
+    for (name, path) in files {
+        ensure!(
+            !name.is_empty()
+                && name.len() <= 80
+                && !name.starts_with("LEGO_")
+                && !name.ends_with("_FILE")
+                && !name.ends_with("_BASE_URL")
+                && !name.ends_with("_ENDPOINT")
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'),
+            "invalid DNS provider credential variable"
+        );
+        ensure!(
+            path.is_absolute(),
+            "DNS credentials require absolute file paths"
+        );
+        private::read_secret(path, 8192)?;
+    }
+    Ok(files.clone())
+}
+
+pub async fn verify(cert: &Path, key: &Path, ca: Option<&Path>, host: &str) -> Result<String> {
+    validate_domain(host)?;
+    let host_flag = if host.parse::<std::net::IpAddr>().is_ok() {
+        "-verify_ip"
+    } else {
+        "-verify_hostname"
+    };
+    let mut chain = Command::new("openssl");
+    chain.args(["verify", "-purpose", "sslserver", host_flag, host]);
+    if let Some(ca) = ca {
+        chain.arg("-CAfile").arg(ca);
+    }
+    chain.arg("-untrusted").arg(cert).arg(cert);
+    openssl(&mut chain, "certificate chain, validity and hostname").await?;
+    let names = openssl(
+        Command::new("openssl")
+            .args(["x509", "-noout", "-ext", "subjectAltName", "-in"])
+            .arg(cert),
+        "certificate subject alternative names",
+    )
+    .await?;
+    let required = if host_flag == "-verify_ip" {
+        "IP Address:"
+    } else {
+        "DNS:"
+    };
+    ensure!(
+        String::from_utf8_lossy(&names).contains(required),
+        "certificate lacks a subject alternative name of the required kind"
+    );
+    let public = openssl(
+        Command::new("openssl")
+            .args(["x509", "-noout", "-pubkey", "-in"])
+            .arg(cert),
+        "certificate public key",
+    )
+    .await?;
+    let private_public = openssl(
+        Command::new("openssl")
+            .args(["pkey", "-pubout", "-passin", "pass:", "-in"])
+            .arg(key),
+        "certificate private key",
+    )
+    .await?;
+    ensure!(
+        !public.is_empty() && public == private_public,
+        "certificate and private key do not match"
+    );
+    let result = openssl(
+        Command::new("openssl")
+            .args(["x509", "-noout", "-enddate", "-in"])
+            .arg(cert),
+        "certificate expiry",
+    )
+    .await?;
+    Ok(String::from_utf8(result)?
+        .trim()
+        .trim_start_matches("notAfter=")
+        .to_owned())
+}
+
+async fn openssl(command: &mut Command, check: &str) -> Result<Vec<u8>> {
+    command
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let answer = tokio::time::timeout(Duration::from_secs(5), command.output())
+        .await
+        .with_context(|| format!("{check}: OpenSSL timed out"))?
+        .context("OpenSSL is required for certificate verification")?;
+    ensure!(answer.status.success(), "{check} failed");
+    Ok(answer.stdout)
+}
+
+fn bounded(path: &Path, max: u64) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let file = File::open(path)?;
+    let mut data = Vec::new();
+    file.take(max + 1).read_to_end(&mut data)?;
+    ensure!(
+        (1..=max).contains(&(data.len() as u64)),
+        "certificate material is empty or exceeds size limit"
+    );
+    Ok(data)
+}
+
+fn validate_domain(host: &str) -> Result<()> {
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return Ok(());
+    }
+    ensure!(
+        host.len() <= 253
+            && host.split('.').all(|label| {
+                let bytes = label.as_bytes();
+                (1..=63).contains(&bytes.len())
+                    && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+                    && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+                    && bytes
+                        .iter()
+                        .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+            }),
+        "certificate host must be a valid DNS name or IP address"
+    );
+    Ok(())
+}
+
+fn switch(root: &Path, generation: &Path) -> Result<()> {
+    ensure!(
+        generation.components().count() == 1
+            && generation
+                .to_str()
+                .is_some_and(|value| value.starts_with("generation-")),
+        "invalid managed certificate generation"
+    );
+    let staging = tempfile::tempdir_in(root)?;
+    let link = staging.path().join("active");
+    symlink(generation, &link)?;
+    fs::rename(link, root.join("active"))?;
+    File::open(root)?.sync_all()?;
+    Ok(())
+}
