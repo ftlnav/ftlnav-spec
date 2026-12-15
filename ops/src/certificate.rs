@@ -64,8 +64,19 @@ impl<'a> Certificates<'a> {
     }
 
     pub fn retained_options(&self) -> Result<Options> {
-        let raw = private::read_secret(&self.root.join("acme.toml"), CERT_LIMIT)?;
+        let raw = self.retained_settings()?;
         toml::from_str(&raw).map_err(|_| anyhow::anyhow!("invalid stored ACME settings"))
+    }
+
+    fn retained_settings(&self) -> Result<String> {
+        let path = self.root.join("active/acme.toml");
+        match fs::symlink_metadata(&path) {
+            Ok(_) => private::read_secret(&path, CERT_LIMIT),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                private::read_secret(&self.root.join("acme.toml"), CERT_LIMIT)
+            }
+            Err(error) => Err(error).context("read active ACME settings"),
+        }
     }
 
     pub fn managed_paths(&self) -> Paths {
@@ -90,10 +101,23 @@ impl<'a> Certificates<'a> {
     ) -> Result<Paths> {
         validate_domain(host)?;
         let _lock = self.lock()?;
-        self.publish(cert, key, ca, host, reload).await
+        let settings = self.retained_settings().ok();
+        self.publish(cert, key, ca, host, settings.as_deref(), reload)
+            .await
     }
 
-    pub async fn obtain(&self, input: &Options, renew: bool, reload: bool) -> Result<Paths> {
+    pub async fn obtain(&self, input: &Options, reload: bool) -> Result<Paths> {
+        let _lock = self.lock()?;
+        self.obtain_locked(input, false, reload).await
+    }
+
+    pub async fn renew(&self, reload: bool) -> Result<Paths> {
+        let _lock = self.lock()?;
+        let options = self.retained_options()?;
+        self.obtain_locked(&options, true, reload).await
+    }
+
+    async fn obtain_locked(&self, input: &Options, renew: bool, reload: bool) -> Result<Paths> {
         let method = input
             .method
             .context("choose DNS-01 or HTTP-01 in the certificate profile")?;
@@ -124,7 +148,7 @@ impl<'a> Certificates<'a> {
             );
         }
         let (directory, namespace) = acme_directory(input)?;
-        let _lock = self.lock()?;
+        let settings = toml::to_string(input)?;
         let acme = self.root.join(namespace);
         private::private_dir(&acme)?;
         let cache = self.layout.cache.join("acme-tools");
@@ -228,15 +252,15 @@ impl<'a> Certificates<'a> {
             status.success(),
             "ACME attempt failed; check challenge reachability, DNS token scope and CA rate limits"
         );
-        let result = self
-            .publish(&leaf, &key, input.trust_ca.as_deref(), domain, reload)
-            .await?;
-        private::atomic(
-            &self.root.join("acme.toml"),
-            toml::to_string(input)?.as_bytes(),
-            0o600,
-        )?;
-        Ok(result)
+        self.publish(
+            &leaf,
+            &key,
+            input.trust_ca.as_deref(),
+            domain,
+            Some(&settings),
+            reload,
+        )
+        .await
     }
 
     pub async fn install_timer(&self) -> Result<String> {
@@ -255,20 +279,24 @@ impl<'a> Certificates<'a> {
         key: &Path,
         ca: Option<&Path>,
         host: &str,
+        settings: Option<&str>,
         reload: bool,
     ) -> Result<Paths> {
         let old_paths = self.managed_paths();
         let cert_bytes = bounded(cert, CERT_LIMIT)?;
         let key_bytes = bounded(key, KEY_LIMIT)?;
         let ca_bytes = ca.map(|path| bounded(path, CERT_LIMIT)).transpose()?;
-        if bounded(&old_paths.certificate, CERT_LIMIT).ok().as_ref() == Some(&cert_bytes)
+        let same_material = bounded(&old_paths.certificate, CERT_LIMIT).ok().as_ref()
+            == Some(&cert_bytes)
             && bounded(&old_paths.key, KEY_LIMIT).ok().as_ref() == Some(&key_bytes)
             && old_paths
                 .trust_ca
                 .as_ref()
                 .and_then(|path| bounded(path, CERT_LIMIT).ok())
-                == ca_bytes
-        {
+                == ca_bytes;
+        let active_settings =
+            private::read_secret(&self.root.join("active/acme.toml"), CERT_LIMIT).ok();
+        if same_material && active_settings.as_deref() == settings {
             verify(
                 &old_paths.certificate,
                 &old_paths.key,
@@ -292,10 +320,14 @@ impl<'a> Certificates<'a> {
         if let (Some(path), Some(contents)) = (&next.trust_ca, &ca_bytes) {
             private::atomic(path, contents, 0o600)?;
         }
+        if let Some(settings) = settings {
+            // Renewal settings must move with the certificate and key through activation.
+            private::atomic(&root.join("acme.toml"), settings.as_bytes(), 0o600)?;
+        }
         verify(&next.certificate, &next.key, next.trust_ca.as_deref(), host).await?;
         let services = Services::new(self.layout)?;
         let _maintenance = reload.then(|| services.lock()).transpose()?;
-        let running = reload && services.status().await?.active == Some(true);
+        let running = reload && !same_material && services.status().await?.active == Some(true);
         let active = self.root.join("active");
         let previous = match fs::read_link(&active) {
             Ok(path) => Some(path),

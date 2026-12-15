@@ -223,14 +223,9 @@ pub async fn certificate(
         }
         CertificateAction::Issue(explicit) => {
             let settings = layout.profiles(profile)?.section("cert")?;
-            certificates
-                .obtain(&explicit.apply(settings), false, true)
-                .await?
+            certificates.obtain(&explicit.apply(settings), true).await?
         }
-        CertificateAction::Renew => {
-            let settings = certificates.retained_options()?;
-            certificates.obtain(&settings, true, true).await?
-        }
+        CertificateAction::Renew => certificates.renew(true).await?,
         CertificateAction::Schedule => {
             return Ok(json!({"timer": certificates.install_timer().await?}));
         }
@@ -378,5 +373,5 @@ pub async fn prepare_certificate(
             "ACME profile domain differs from the configured HTTPS or TLS name"
         );
     }
-    Ok(Some(certificates.obtain(&options, false, false).await?))
+    Ok(Some(certificates.obtain(&options, false).await?))
 }
