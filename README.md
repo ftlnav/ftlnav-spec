@@ -4,7 +4,7 @@
 
 The public home for FTL Nav protocols, API specifications, and data contracts.
 
-This repository is in initialization and architecture design. Implementation and releases are pending.
+Federation v1 defines the shared first-flight wire contract.
 
 ## Design documents
 
@@ -13,7 +13,7 @@ This repository is in initialization and architecture design. Implementation and
 - [Schema workspace](schemas/README.md)
 - [Synthetic fixtures workspace](fixtures/README.md)
 
-The federation protocol, API, and schema are open design topics.
+- [Federation v1 contract](docs/federation-v1.md)
 
 ## License
 

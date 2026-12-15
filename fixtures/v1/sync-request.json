@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "hub_id": "00000000-0000-4000-8000-000000000001",
+  "outpost_id": "00000000-0000-4000-8000-000000000002",
+  "pair_id": "00000000-0000-4000-8000-000000000004",
+  "activate": true,
+  "terminated": false,
+  "acknowledged_revision": 0,
+  "grant": {
+    "grant_id": "00000000-0000-4000-8000-000000000005",
+    "pair_id": "00000000-0000-4000-8000-000000000004",
+    "revision": 1,
+    "allowed_endpoint_ids": [
+      "00000000-0000-4000-8000-000000000006"
+    ],
+    "max_authorizations": 8,
+    "expires_at": 2000000600,
+    "enabled": true
+  },
+  "endpoint_revision": 1,
+  "endpoints": [
+    {
+      "endpoint_id": "00000000-0000-4000-8000-000000000006",
+      "display_name": "Example UDP",
+      "advertise_host": "outpost.example.test",
+      "advertise_port": 18443,
+      "enabled": true,
+      "health": "ready",
+      "parameters": {
+        "kind": "hysteria2",
+        "server_name": "outpost.example.test"
+      }
+    }
+  ],
+  "applied": []
+}

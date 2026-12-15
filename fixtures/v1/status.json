@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "hub_id": "00000000-0000-4000-8000-000000000001",
+  "outpost_id": "00000000-0000-4000-8000-000000000002",
+  "pair_id": "00000000-0000-4000-8000-000000000004",
+  "status": "pending",
+  "comparison_code": "123456",
+  "pending_until": 2000000150,
+  "hub_approved": false,
+  "grant_confirmed": false
+}

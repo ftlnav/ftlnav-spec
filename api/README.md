@@ -1,3 +1,3 @@
 # API specifications
 
-This directory is reserved for reviewed specifications. API surfaces and versions are open design topics.
+[Federation HTTPS API v1](v1.md) documents the Hub's public bindings for Outpost and subscription clients.

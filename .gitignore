@@ -10,3 +10,6 @@ Desktop.ini
 .env
 .env.*
 !.env.example
+
+# Rust build output
+/target/
