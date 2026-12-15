@@ -1,0 +1,809 @@
+{
+  "PairBegin": {
+    "$defs": {
+      "Protocol": {
+        "enum": [
+          "hysteria2",
+          "vless_reality"
+        ],
+        "type": "string"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "attempt_id": {
+        "format": "uuid",
+        "type": "string"
+      },
+      "hub_id": {
+        "format": "uuid",
+        "type": "string"
+      },
+      "invitation": {
+        "type": "string"
+      },
+      "outpost_id": {
+        "format": "uuid",
+        "type": "string"
+      },
+      "protocols": {
+        "items": {
+          "$ref": "#/$defs/Protocol"
+        },
+        "type": "array"
+      },
+      "token_digest": {
+        "description": "Lowercase hexadecimal SHA-256 of the decoded, 32-byte pairing token.",
+        "type": "string"
+      },
+      "version": {
+        "format": "uint8",
+        "maximum": 1,
+        "minimum": 1,
+        "type": "integer"
+      }
+    },
+    "required": [
+      "version",
+      "hub_id",
+      "outpost_id",
+      "attempt_id",
+      "invitation",
+      "token_digest",
+      "protocols"
+    ],
+    "title": "PairBegin",
+    "type": "object"
+  },
+  "PairConfirm": {
+    "$defs": {
+      "ClientParameters": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "hysteria2",
+                "type": "string"
+              },
+              "server_name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "server_name"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "vless_reality",
+                "type": "string"
+              },
+              "public_key": {
+                "type": "string"
+              },
+              "server_name": {
+                "type": "string"
+              },
+              "short_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "server_name",
+              "public_key",
+              "short_id"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Endpoint": {
+        "additionalProperties": false,
+        "properties": {
+          "advertise_host": {
+            "type": "string"
+          },
+          "advertise_port": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "display_name": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "endpoint_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "health": {
+            "$ref": "#/$defs/EndpointHealth"
+          },
+          "parameters": {
+            "$ref": "#/$defs/ClientParameters"
+          }
+        },
+        "required": [
+          "endpoint_id",
+          "display_name",
+          "advertise_host",
+          "advertise_port",
+          "enabled",
+          "health",
+          "parameters"
+        ],
+        "type": "object"
+      },
+      "EndpointHealth": {
+        "enum": [
+          "ready",
+          "unknown",
+          "unavailable"
+        ],
+        "type": "string"
+      },
+      "Grant": {
+        "additionalProperties": false,
+        "properties": {
+          "allowed_endpoint_ids": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "expires_at": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "grant_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "max_authorizations": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "pair_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "grant_id",
+          "pair_id",
+          "revision",
+          "allowed_endpoint_ids",
+          "max_authorizations",
+          "expires_at",
+          "enabled"
+        ],
+        "type": "object"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "endpoints": {
+        "items": {
+          "$ref": "#/$defs/Endpoint"
+        },
+        "type": "array"
+      },
+      "grant": {
+        "$ref": "#/$defs/Grant"
+      },
+      "hub_id": {
+        "format": "uuid",
+        "type": "string"
+      },
+      "outpost_id": {
+        "format": "uuid",
+        "type": "string"
+      },
+      "version": {
+        "format": "uint8",
+        "maximum": 1,
+        "minimum": 1,
+        "type": "integer"
+      }
+    },
+    "required": [
+      "version",
+      "hub_id",
+      "outpost_id",
+      "grant",
+      "endpoints"
+    ],
+    "title": "PairConfirm",
+    "type": "object"
+  },
+  "PairStatus": {
+    "$defs": {
+      "PairState": {
+        "enum": [
+          "pending",
+          "accepted",
+          "active",
+          "suspended",
+          "revoked",
+          "cancelled",
+          "expired"
+        ],
+        "type": "string"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "comparison_code": {
+        "type": "string"
+      },
+      "grant_confirmed": {
+        "type": "boolean"
+      },
+      "hub_approved": {
+        "type": "boolean"
+      },
+      "hub_id": {
+        "format": "uuid",
+        "type": "string"
+      },
+      "outpost_id": {
+        "format": "uuid",
+        "type": "string"
+      },
+      "pair_id": {
+        "format": "uuid",
+        "type": "string"
+      },
+      "pending_until": {
+        "format": "int64",
+        "type": "integer"
+      },
+      "status": {
+        "$ref": "#/$defs/PairState"
+      },
+      "version": {
+        "format": "uint8",
+        "maximum": 1,
+        "minimum": 1,
+        "type": "integer"
+      }
+    },
+    "required": [
+      "version",
+      "hub_id",
+      "outpost_id",
+      "pair_id",
+      "status",
+      "comparison_code",
+      "pending_until",
+      "hub_approved",
+      "grant_confirmed"
+    ],
+    "title": "PairStatus",
+    "type": "object"
+  },
+  "Problem": {
+    "$defs": {
+      "ErrorCode": {
+        "enum": [
+          "invalid_request",
+          "unauthorized",
+          "not_found",
+          "conflict",
+          "expired",
+          "scope_denied",
+          "stale_revision",
+          "rate_limited",
+          "unavailable",
+          "engine_rejected"
+        ],
+        "type": "string"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "code": {
+        "$ref": "#/$defs/ErrorCode"
+      },
+      "version": {
+        "format": "uint8",
+        "maximum": 1,
+        "minimum": 1,
+        "type": "integer"
+      }
+    },
+    "required": [
+      "version",
+      "code"
+    ],
+    "title": "Problem",
+    "type": "object"
+  },
+  "SyncRequest": {
+    "$defs": {
+      "AppliedAuthorization": {
+        "additionalProperties": false,
+        "properties": {
+          "authz_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "credential": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ProxyCredential"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "endpoint_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "error_code": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ErrorCode"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "existing_connections": {
+            "$ref": "#/$defs/ConnectionDisposition"
+          },
+          "generation": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "observed_at": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "status": {
+            "$ref": "#/$defs/AppliedState"
+          }
+        },
+        "required": [
+          "authz_id",
+          "endpoint_id",
+          "generation",
+          "status",
+          "observed_at",
+          "existing_connections"
+        ],
+        "type": "object"
+      },
+      "AppliedState": {
+        "enum": [
+          "pending",
+          "applied",
+          "rejected",
+          "revoked",
+          "expired",
+          "error"
+        ],
+        "type": "string"
+      },
+      "ClientParameters": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "hysteria2",
+                "type": "string"
+              },
+              "server_name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "server_name"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "vless_reality",
+                "type": "string"
+              },
+              "public_key": {
+                "type": "string"
+              },
+              "server_name": {
+                "type": "string"
+              },
+              "short_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "server_name",
+              "public_key",
+              "short_id"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "ConnectionDisposition": {
+        "enum": [
+          "not_applicable",
+          "pending",
+          "confirmed",
+          "unsupported",
+          "error"
+        ],
+        "type": "string"
+      },
+      "Endpoint": {
+        "additionalProperties": false,
+        "properties": {
+          "advertise_host": {
+            "type": "string"
+          },
+          "advertise_port": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "display_name": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "endpoint_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "health": {
+            "$ref": "#/$defs/EndpointHealth"
+          },
+          "parameters": {
+            "$ref": "#/$defs/ClientParameters"
+          }
+        },
+        "required": [
+          "endpoint_id",
+          "display_name",
+          "advertise_host",
+          "advertise_port",
+          "enabled",
+          "health",
+          "parameters"
+        ],
+        "type": "object"
+      },
+      "EndpointHealth": {
+        "enum": [
+          "ready",
+          "unknown",
+          "unavailable"
+        ],
+        "type": "string"
+      },
+      "ErrorCode": {
+        "enum": [
+          "invalid_request",
+          "unauthorized",
+          "not_found",
+          "conflict",
+          "expired",
+          "scope_denied",
+          "stale_revision",
+          "rate_limited",
+          "unavailable",
+          "engine_rejected"
+        ],
+        "type": "string"
+      },
+      "Grant": {
+        "additionalProperties": false,
+        "properties": {
+          "allowed_endpoint_ids": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "expires_at": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "grant_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "max_authorizations": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "pair_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "grant_id",
+          "pair_id",
+          "revision",
+          "allowed_endpoint_ids",
+          "max_authorizations",
+          "expires_at",
+          "enabled"
+        ],
+        "type": "object"
+      },
+      "ProxyCredential": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "hysteria2",
+                "type": "string"
+              },
+              "password": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "password"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "vless_reality",
+                "type": "string"
+              },
+              "uuid": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "uuid"
+            ],
+            "type": "object"
+          }
+        ]
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "acknowledged_revision": {
+        "format": "uint64",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "activate": {
+        "type": "boolean"
+      },
+      "applied": {
+        "items": {
+          "$ref": "#/$defs/AppliedAuthorization"
+        },
+        "type": "array"
+      },
+      "endpoint_revision": {
+        "format": "uint64",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "endpoints": {
+        "items": {
+          "$ref": "#/$defs/Endpoint"
+        },
+        "type": "array"
+      },
+      "grant": {
+        "$ref": "#/$defs/Grant"
+      },
+      "hub_id": {
+        "format": "uuid",
+        "type": "string"
+      },
+      "outpost_id": {
+        "format": "uuid",
+        "type": "string"
+      },
+      "pair_id": {
+        "format": "uuid",
+        "type": "string"
+      },
+      "terminated": {
+        "type": "boolean"
+      },
+      "version": {
+        "format": "uint8",
+        "maximum": 1,
+        "minimum": 1,
+        "type": "integer"
+      }
+    },
+    "required": [
+      "version",
+      "hub_id",
+      "outpost_id",
+      "pair_id",
+      "activate",
+      "terminated",
+      "acknowledged_revision",
+      "grant",
+      "endpoint_revision",
+      "endpoints",
+      "applied"
+    ],
+    "title": "SyncRequest",
+    "type": "object"
+  },
+  "SyncResponse": {
+    "$defs": {
+      "DesiredAuthorization": {
+        "additionalProperties": false,
+        "properties": {
+          "authz_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "endpoint_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "generation": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "grant_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/$defs/DesiredState"
+          }
+        },
+        "required": [
+          "authz_id",
+          "grant_id",
+          "endpoint_id",
+          "state",
+          "generation",
+          "expires_at"
+        ],
+        "type": "object"
+      },
+      "DesiredState": {
+        "enum": [
+          "active",
+          "suspended",
+          "revoked"
+        ],
+        "type": "string"
+      },
+      "PairState": {
+        "enum": [
+          "pending",
+          "accepted",
+          "active",
+          "suspended",
+          "revoked",
+          "cancelled",
+          "expired"
+        ],
+        "type": "string"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "desired": {
+        "items": {
+          "$ref": "#/$defs/DesiredAuthorization"
+        },
+        "type": "array"
+      },
+      "desired_revision": {
+        "format": "uint64",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "hub_id": {
+        "format": "uuid",
+        "type": "string"
+      },
+      "outpost_id": {
+        "format": "uuid",
+        "type": "string"
+      },
+      "pair_id": {
+        "format": "uuid",
+        "type": "string"
+      },
+      "relationship": {
+        "$ref": "#/$defs/PairState"
+      },
+      "server_time": {
+        "format": "int64",
+        "type": "integer"
+      },
+      "valid_until": {
+        "format": "int64",
+        "type": "integer"
+      },
+      "version": {
+        "format": "uint8",
+        "maximum": 1,
+        "minimum": 1,
+        "type": "integer"
+      }
+    },
+    "required": [
+      "version",
+      "hub_id",
+      "outpost_id",
+      "pair_id",
+      "relationship",
+      "desired_revision",
+      "server_time",
+      "valid_until",
+      "desired"
+    ],
+    "title": "SyncResponse",
+    "type": "object"
+  }
+}
