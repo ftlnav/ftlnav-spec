@@ -36,6 +36,7 @@ pub struct Options {
     pub trust_ca: Option<PathBuf>,
     pub directory: Option<String>,
     pub directory_ca: Option<PathBuf>,
+    pub backend_archive: Option<PathBuf>,
     #[serde(default)]
     pub staging: bool,
     #[serde(default)]
@@ -126,7 +127,14 @@ impl<'a> Certificates<'a> {
         let _lock = self.lock()?;
         let acme = self.root.join(namespace);
         private::private_dir(&acme)?;
-        let lego = LEGO.install(&self.root.join("tools"), None).await?;
+        let cache = self.layout.cache.join("acme-tools");
+        let lego = match LEGO.installed(&cache)? {
+            Some(executable) => executable,
+            None => {
+                LEGO.install(&cache, input.backend_archive.as_deref())
+                    .await?
+            }
+        };
         let mut command = Command::new(lego);
         command
             .arg("run")

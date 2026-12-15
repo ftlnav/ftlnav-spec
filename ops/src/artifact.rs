@@ -216,10 +216,38 @@ async fn download(url: &str, path: &Path) -> Result<()> {
     let client = reqwest::Client::builder()
         .https_only(true)
         .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(180))
+        .read_timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(240))
         .redirect(reqwest::redirect::Policy::limited(5))
         .user_agent("ftlnav-ops")
         .build()?;
+    match download_once(&client, url, path).await {
+        Err(error)
+            if error
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(retryable) =>
+        {
+            fs::remove_file(path).context("discard interrupted release download")?;
+            tokio::time::sleep(Duration::from_millis(750)).await;
+            download_once(&client, url, path)
+                .await
+                .context("retry the interrupted release download")
+        }
+        result => result,
+    }
+}
+
+fn retryable(error: &reqwest::Error) -> bool {
+    error.is_connect()
+        || error.is_timeout()
+        || error.is_body()
+        || error.is_decode()
+        || error
+            .status()
+            .is_some_and(|status| status.is_server_error())
+}
+
+async fn download_once(client: &reqwest::Client, url: &str, path: &Path) -> Result<()> {
     let file = private::create_private(path)?;
     let mut file = tokio::fs::File::from_std(file);
     let mut response = client.get(url).send().await?.error_for_status()?;

@@ -150,6 +150,11 @@ pub struct AcmeArgs {
     cloudflare_token_file: Option<PathBuf>,
     #[arg(long)]
     cloudflare_zone_token_file: Option<PathBuf>,
+    #[arg(
+        long,
+        help = "Import the original pinned Lego archive when network access is restricted"
+    )]
+    backend_archive: Option<PathBuf>,
     #[arg(long)]
     trust_ca: Option<PathBuf>,
     #[arg(long, conflicts_with = "production")]
@@ -184,6 +189,7 @@ impl AcmeArgs {
                 .insert("CLOUDFLARE_ZONE_API_TOKEN".to_owned(), path);
         }
         values.trust_ca = self.trust_ca.or(values.trust_ca);
+        values.backend_archive = self.backend_archive.or(values.backend_archive);
         values.staging = self.staging || (values.staging && !self.production);
         values.accept_terms |= self.accept_terms;
         values
