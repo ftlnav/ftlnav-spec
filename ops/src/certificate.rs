@@ -251,6 +251,8 @@ impl<'a> Certificates<'a> {
             );
             command.env("LEGO_CA_CERTIFICATES", path);
         }
+        let _dns_operation =
+            matches!(method, Method::Dns).then(crate::terminal::DnsOperation::begin);
         let mut limit = Duration::from_secs(180);
         let mut challenge = None;
         match method {
@@ -278,18 +280,27 @@ impl<'a> Certificates<'a> {
                     crate::dns::preflight(domain, authorities, input.dns_tcp_only.unwrap_or(false))
                         .await?;
                 retained.dns_tcp_only = Some(tcp_only);
-                eprintln!(
-                    "ACME DNS propagation transport: {}",
-                    if tcp_only {
-                        "TCP only"
-                    } else {
-                        "UDP with TCP fallback"
-                    }
-                );
+                let (english, chinese) = if tcp_only {
+                    (
+                        "ACME DNS propagation transport: TCP only",
+                        "ACME DNS 传播检测使用 TCP",
+                    )
+                } else {
+                    (
+                        "ACME DNS propagation transport: UDP with TCP fallback",
+                        "ACME DNS 传播检测使用 UDP，可回退至 TCP",
+                    )
+                };
+                crate::progress::notice(english, chinese);
                 command
                     .arg("--dns")
                     .arg(if rfc2136 { "httpreq" } else { provider })
                     .args(["--dns.resolvers", crate::dns::RECURSORS]);
+                // An interactive Ctrl-C is handled by the caller. Keep the backend alive
+                // until its challenge cleanup or the existing deadline.
+                if crate::terminal::handles_interrupt() {
+                    command.process_group(0);
+                }
                 if tcp_only {
                     command.env("LEGO_EXPERIMENTAL_DNS_TCP_ONLY", "true");
                 }
@@ -358,6 +369,13 @@ impl<'a> Certificates<'a> {
                 "等待 HTTP-01 验证与 ACME 签发",
             )
         };
+        if crate::terminal::cancellation_pending() {
+            if let Some(challenge) = challenge {
+                challenge.cleanup().await?;
+            }
+            progress.cancelled();
+            return Err(crate::terminal::Cancelled.into());
+        }
         let status = tokio::time::timeout(limit, command.status()).await;
         if let Some(challenge) = challenge {
             challenge.cleanup().await?;
@@ -368,6 +386,10 @@ impl<'a> Certificates<'a> {
             status.success(),
             "ACME attempt failed; check challenge reachability, DNS token scope and CA rate limits"
         );
+        if crate::terminal::cancellation_pending() {
+            progress.cancelled();
+            return Err(crate::terminal::Cancelled.into());
+        }
         progress.finish();
         let progress = crate::progress::Progress::stage(
             "Verifying the issued certificate",

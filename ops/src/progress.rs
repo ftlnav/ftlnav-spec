@@ -17,6 +17,28 @@ const STATIC: u8 = 1;
 const ANIMATED: u8 = 2;
 static MODE: AtomicU8 = AtomicU8::new(OFF);
 
+fn cancellation_label(language: Locale) -> &'static str {
+    translate(
+        language,
+        "Cancellation requested. Waiting for DNS challenge cleanup.",
+        "已请求取消，等待 DNS 挑战清理。",
+    )
+}
+
+pub(crate) fn announce_cancellation() {
+    if MODE.load(Ordering::Relaxed) == STATIC {
+        eprintln!("{}", cancellation_label(locale()));
+    }
+}
+
+pub(crate) fn notice(english: &str, chinese: &str) {
+    if MODE.load(Ordering::Relaxed) == OFF {
+        eprintln!("{english}");
+    } else {
+        crate::terminal::info(translate(locale(), english, chinese));
+    }
+}
+
 pub fn configure(machine: bool, interactive: bool, no_animation: bool) {
     let mode = if machine {
         OFF
@@ -91,6 +113,7 @@ impl Progress {
                     };
                     // The renderer updates the real byte position independently of the terminal's tick.
                     let mut previous = 0;
+                    let mut cancellation_announced = false;
                     loop {
                         let finish = match receiver.recv_timeout(Duration::from_millis(100)) {
                             Ok(outcome) => Some(outcome),
@@ -98,6 +121,10 @@ impl Progress {
                             Err(RecvTimeoutError::Disconnected) => Some(Outcome::Interrupted),
                         };
                         let received = bytes.load(Ordering::Relaxed);
+                        if !cancellation_announced && crate::terminal::cancellation_pending() {
+                            indicator.message(cancellation_label(language));
+                            cancellation_announced = true;
+                        }
                         if received != previous {
                             if expected.is_some() {
                                 indicator.advance(received - previous);
@@ -140,6 +167,10 @@ impl Progress {
 
     pub fn fail(mut self) {
         self.end(Outcome::Failed);
+    }
+
+    pub(crate) fn cancelled(mut self) {
+        self.end(Outcome::Interrupted);
     }
 
     fn end(&mut self, outcome: Outcome) {

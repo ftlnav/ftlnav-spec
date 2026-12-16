@@ -192,6 +192,19 @@ pub(crate) fn chinese(message: &str) -> &str {
         "noninteractive initialization requires --yes" => "非交互初始化需要指定 --yes",
         "Hysteria2 TLS hostname is required" => "Hysteria2 需要 TLS 主机名",
         "Cloudflare denied the zone query" => "Cloudflare 拒绝查询此区域",
+        "HTTP-01 bind failed; check port ownership or select DNS-01" => {
+            "HTTP-01 绑定失败，请检查端口占用或选择 DNS-01"
+        }
+        "the ACME directory CA must be an absolute file path" => {
+            "ACME 目录信任链必须使用文件的绝对路径"
+        }
+        "ACME attempt failed; check challenge reachability, DNS token scope and CA rate limits" => {
+            "ACME 申请失败，请检查挑战网络可达性、DNS 令牌权限和 CA 速率限制"
+        }
+        "ACME backend timed out; verify the isolated challenge and its cleanup before retrying" => {
+            "ACME 后端超时，请核对本次挑战及清理结果后再试"
+        }
+        "start the pinned ACME backend" => "启动固定版本的 ACME 后端失败",
         "Manage an autonomous FTL Nav Outpost" => "管理独立的 FTL Nav Outpost 节点",
         "Manage an FTL Nav Hub" => "管理 FTL Nav Hub",
         "Configure a new instance after previewing its own listeners" => "核对本地监听后初始化实例",

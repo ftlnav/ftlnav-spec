@@ -215,10 +215,14 @@ pub async fn ask(
                 }
             }
             Ok(None) => return Ok(None),
-            Err(error) => terminal::info(&format!(
-                "{} · {error:#}",
-                terminal::text("Certificate setup")
-            )),
+            Err(error) => {
+                let details = error.to_string();
+                terminal::info(&format!(
+                    "{} · {}",
+                    terminal::text("Certificate setup"),
+                    terminal::text(&details)
+                ));
+            }
         }
     }
     Ok(None)
