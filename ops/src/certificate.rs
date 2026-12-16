@@ -9,7 +9,7 @@ use std::{
     os::unix::fs::{OpenOptionsExt, symlink},
     path::{Path, PathBuf},
     process::Stdio,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::process::Command;
 
@@ -25,13 +25,15 @@ pub enum Method {
     Http,
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Options {
     pub method: Option<Method>,
     pub domain: Option<String>,
     pub email: Option<String>,
     pub provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cloudflare_zone: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dns_tcp_only: Option<bool>,
     #[serde(default)]
@@ -45,6 +47,12 @@ pub struct Options {
     pub staging: bool,
     #[serde(default)]
     pub accept_terms: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terms_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terms_accepted_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub share_account: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -67,7 +75,7 @@ impl<'a> Certificates<'a> {
         }
     }
 
-    fn renewal_options(&self) -> Result<Options> {
+    pub(crate) fn renewal_options(&self) -> Result<Options> {
         let raw = self.retained_settings()?;
         let options: Options =
             toml::from_str(&raw).map_err(|_| anyhow::anyhow!("invalid stored ACME settings"))?;
@@ -167,12 +175,7 @@ impl<'a> Certificates<'a> {
             .email
             .as_deref()
             .context("ACME contact email is required")?;
-        ensure!(
-            email.contains('@')
-                && email.len() <= 254
-                && !email.chars().any(|c| c.is_control() || c.is_whitespace()),
-            "invalid ACME contact email"
-        );
+        validate_email(email)?;
         ensure!(
             input.accept_terms,
             "record acceptance of the CA terms in the certificate profile"
@@ -188,9 +191,27 @@ impl<'a> Certificates<'a> {
             );
         }
         let (directory, namespace) = acme_directory(input)?;
-        let settings = toml::to_string(input)?;
-        let acme = self.root.join(namespace);
+        let mut retained = input.clone();
+        if !renew || input.terms_accepted_at.is_some() {
+            let current = terms(input).await?;
+            if renew || input.terms_accepted_at.is_some() {
+                ensure!(
+                    input.terms_url == current,
+                    "CA subscriber agreement changed; review the current terms and run cert issue explicitly"
+                );
+            }
+            retained.terms_url = current;
+            retained.terms_accepted_at = input.terms_accepted_at.or(Some(
+                SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+            ));
+        }
+        let acme = self.root.join(&namespace);
         private::private_dir(&acme)?;
+        let _account = if input.share_account {
+            Some(shared_account(self.layout, &acme, &namespace, email)?)
+        } else {
+            None
+        };
         let cache = self.layout.cache.join("acme-tools");
         let lego = match LEGO.installed(&cache)? {
             Some(executable) => executable,
@@ -231,6 +252,7 @@ impl<'a> Certificates<'a> {
             command.env("LEGO_CA_CERTIFICATES", path);
         }
         let mut limit = Duration::from_secs(180);
+        let mut challenge = None;
         match method {
             Method::Dns => {
                 let provider = input
@@ -238,17 +260,54 @@ impl<'a> Certificates<'a> {
                     .as_deref()
                     .context("choose a supported Lego DNS provider")?;
                 let files = provider_secrets(provider, &input.secret_files)?;
+                let rfc2136 = provider == "dnsupdate";
+                let authorities = if rfc2136 {
+                    let server = files
+                        .get("DNSUPDATE_NAMESERVER")
+                        .context("RFC2136 requires an explicit DNSUPDATE_NAMESERVER file")?;
+                    vec![private::read_secret(server, 8192)?]
+                } else if provider == "cloudflare"
+                    && let Some(zone) = &input.cloudflare_zone
+                {
+                    let token = private::read_secret(&files["CLOUDFLARE_DNS_API_TOKEN"], 8192)?;
+                    crate::setup::verify_cloudflare(zone, domain, &token).await?
+                } else {
+                    Vec::new()
+                };
+                let tcp_only =
+                    crate::dns::preflight(domain, authorities, input.dns_tcp_only.unwrap_or(false))
+                        .await?;
+                retained.dns_tcp_only = Some(tcp_only);
+                eprintln!(
+                    "ACME DNS propagation transport: {}",
+                    if tcp_only {
+                        "TCP only"
+                    } else {
+                        "UDP with TCP fallback"
+                    }
+                );
                 command
                     .arg("--dns")
-                    .arg(provider)
-                    .args(["--dns.resolvers", "1.1.1.1:53,8.8.8.8:53"]);
-                if input.dns_tcp_only == Some(true) {
+                    .arg(if rfc2136 { "httpreq" } else { provider })
+                    .args(["--dns.resolvers", crate::dns::RECURSORS]);
+                if tcp_only {
                     command.env("LEGO_EXPERIMENTAL_DNS_TCP_ONLY", "true");
                 }
-                for (name, path) in files {
-                    command.env(format!("{name}_FILE"), path);
+                if rfc2136 {
+                    let pending = acme.join(format!("pending-dns-{domain}.json"));
+                    challenge = Some(
+                        crate::rfc2136::Challenge::start(&mut command, &files, domain, &pending)
+                            .await?,
+                    );
+                } else {
+                    for (name, path) in files {
+                        command.env(format!("{name}_FILE"), path);
+                    }
                 }
                 if provider == "cloudflare" {
+                    if let Some(path) = crate::setup::cloudflare_ca_file()? {
+                        command.env("SSL_CERT_FILE", path);
+                    }
                     // Unpublished names can be negatively cached for half an hour.
                     command
                         .env("CLOUDFLARE_PROPAGATION_TIMEOUT", "1920")
@@ -288,13 +347,25 @@ impl<'a> Certificates<'a> {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        let status = tokio::time::timeout(limit, command.status())
-            .await.context("ACME backend timed out; verify the isolated challenge and its cleanup before retrying")?
+        let status = tokio::time::timeout(limit, command.status()).await;
+        if let Some(challenge) = challenge {
+            challenge.cleanup().await?;
+        }
+        let status = status.context("ACME backend timed out; verify the isolated challenge and its cleanup before retrying")?
             .context("start the pinned ACME backend")?;
         ensure!(
             status.success(),
             "ACME attempt failed; check challenge reachability, DNS token scope and CA rate limits"
         );
+        if input.staging {
+            verify(&leaf, &key, input.trust_ca.as_deref(), domain).await?;
+            return Ok(Paths {
+                certificate: leaf,
+                key,
+                trust_ca: input.trust_ca.clone(),
+            });
+        }
+        let settings = toml::to_string(&retained)?;
         self.publish(
             &leaf,
             &key,
@@ -314,6 +385,10 @@ impl<'a> Certificates<'a> {
         );
         self.renewal_options()?;
         Services::new(self.layout)?.install_renewal().await
+    }
+
+    pub fn renewable(&self) -> Result<bool> {
+        self.active_marker(MANAGED_ACME)
     }
 
     async fn publish(
@@ -425,6 +500,40 @@ impl<'a> Certificates<'a> {
     }
 }
 
+fn shared_account(layout: &Layout, acme: &Path, namespace: &str, email: &str) -> Result<File> {
+    use sha2::{Digest, Sha256};
+
+    let identity = hex::encode(Sha256::digest(format!("{namespace}\n{email}")));
+    let parent = layout.config.join("acme-accounts");
+    private::private_dir(&parent)?;
+    let root = parent.join(identity);
+    private::private_dir(&root)?;
+    let path = root.join("account.lock");
+    let lock = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)?;
+    private::owned(&path, &lock.metadata()?)?;
+    ensure!(lock.metadata()?.is_file(), "invalid ACME account lock");
+    FileExt::try_lock_exclusive(&lock).context("another instance is using this ACME account")?;
+    let target = root.join("accounts");
+    private::private_dir(&target)?;
+    let link = acme.join("accounts");
+    match fs::symlink_metadata(&link) {
+        Ok(metadata) => ensure!(
+            metadata.file_type().is_symlink() && fs::read_link(&link)? == target,
+            "the instance already owns an ACME account; keep the existing account instead"
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => symlink(&target, &link)?,
+        Err(error) => return Err(error.into()),
+    }
+    Ok(lock)
+}
+
 fn acme_directory(options: &Options) -> Result<(String, String)> {
     use sha2::{Digest, Sha256};
     if let Some(directory) = &options.directory {
@@ -439,7 +548,12 @@ fn acme_directory(options: &Options) -> Result<(String, String)> {
             "the ACME directory must be HTTPS without credentials, query or fragment"
         );
         let digest = hex::encode(Sha256::digest(url.as_str().as_bytes()));
-        return Ok((url.to_string(), format!("directory-{}", &digest[..24])));
+        let prefix = if options.staging {
+            "staging-directory"
+        } else {
+            "directory"
+        };
+        return Ok((url.to_string(), format!("{prefix}-{}", &digest[..24])));
     }
     let (endpoint, namespace) = if options.staging {
         (
@@ -455,7 +569,71 @@ fn acme_directory(options: &Options) -> Result<(String, String)> {
     Ok((endpoint.to_owned(), namespace.to_owned()))
 }
 
-fn provider_secrets(
+pub(crate) async fn terms(input: &Options) -> Result<Option<String>> {
+    #[derive(Deserialize)]
+    struct Directory {
+        meta: Option<Meta>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Meta {
+        terms_of_service: Option<String>,
+    }
+
+    let (directory, _) = acme_directory(input)?;
+    let mut client = crate::setup::client();
+    if let Some(path) = &input.directory_ca {
+        ensure!(
+            path.is_absolute(),
+            "the ACME directory CA must be an absolute file path"
+        );
+        for certificate in reqwest::Certificate::from_pem_bundle(&bounded(path, CERT_LIMIT)?)? {
+            client = client.add_root_certificate(certificate);
+        }
+    }
+    let result = client
+        .build()?
+        .get(directory)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Directory>()
+        .await
+        .context("invalid ACME directory metadata")?;
+    let terms = result.meta.and_then(|meta| meta.terms_of_service);
+    if let Some(value) = &terms {
+        let url = reqwest::Url::parse(value).context("invalid CA terms URL")?;
+        let inline = input.directory.is_some()
+            && input.directory_ca.is_some()
+            && value.starts_with("data:text/plain,");
+        let https = url.scheme() == "https"
+            && url.host().is_some()
+            && url.username().is_empty()
+            && url.password().is_none();
+        ensure!(
+            (https || inline) && value.len() <= 2048 && !value.chars().any(char::is_control),
+            "use HTTPS CA terms or bounded plain text terms from a controlled CA"
+        );
+    }
+    Ok(terms)
+}
+
+pub(crate) fn validate_email(email: &str) -> Result<()> {
+    let Some((local, domain)) = email.split_once('@') else {
+        bail!("invalid ACME contact email");
+    };
+    ensure!(
+        !local.is_empty()
+            && !domain.contains('@')
+            && email.len() <= 254
+            && !email.chars().any(|c| c.is_control() || c.is_whitespace()),
+        "invalid ACME contact email"
+    );
+    validate_domain(domain).context("invalid ACME contact email domain")
+}
+
+pub(crate) fn provider_secrets(
     provider: &str,
     files: &BTreeMap<String, PathBuf>,
 ) -> Result<BTreeMap<String, PathBuf>> {
@@ -549,6 +727,10 @@ pub async fn verify(cert: &Path, key: &Path, ca: Option<&Path>, host: &str) -> R
         !public.is_empty() && public == private_public,
         "certificate and private key do not match"
     );
+    expiration(cert).await
+}
+
+pub(crate) async fn expiration(cert: &Path) -> Result<String> {
     let result = openssl(
         Command::new("openssl")
             .args(["x509", "-noout", "-enddate", "-in"])
@@ -587,7 +769,7 @@ fn bounded(path: &Path, max: u64) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-fn validate_domain(host: &str) -> Result<()> {
+pub(crate) fn validate_domain(host: &str) -> Result<()> {
     if host.parse::<std::net::IpAddr>().is_ok() {
         return Ok(());
     }
@@ -621,4 +803,23 @@ fn switch(root: &Path, generation: &Path) -> Result<()> {
     fs::rename(link, root.join("active"))?;
     File::open(root)?.sync_all()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staging_does_not_share_custom_ca_storage() -> Result<()> {
+        let mut options = Options {
+            directory: Some("https://ca.example.test/directory".to_owned()),
+            ..Options::default()
+        };
+        let (live, live_storage) = acme_directory(&options)?;
+        options.staging = true;
+        let (staging, staging_storage) = acme_directory(&options)?;
+        assert_eq!(live, staging);
+        assert_ne!(live_storage, staging_storage);
+        Ok(())
+    }
 }
