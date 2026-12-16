@@ -6,11 +6,12 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::{
     env, fs,
+    future::Future,
     io::{self, IsTerminal},
     net::{IpAddr, SocketAddr},
     os::unix::fs::MetadataExt,
     path::Path,
-    sync::atomic::{AtomicU8, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, Ordering},
 };
 use terminal_ui_cliclack::{
     Choice, ColorLevel, LocaleInputs, LocaleSource, PromptOutcome, PromptSession, PromptTheme,
@@ -20,6 +21,71 @@ use terminal_ui_cliclack::{
 pub use terminal_ui_cliclack::Locale;
 
 static LANGUAGE: AtomicU8 = AtomicU8::new(0);
+static HANDLES_INTERRUPT: AtomicBool = AtomicBool::new(false);
+static DNS_OPERATION: AtomicBool = AtomicBool::new(false);
+static CANCEL_PENDING: AtomicBool = AtomicBool::new(false);
+
+pub(crate) struct DnsOperation;
+
+impl DnsOperation {
+    pub(crate) fn begin() -> Self {
+        DNS_OPERATION.store(true, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for DnsOperation {
+    fn drop(&mut self) {
+        DNS_OPERATION.store(false, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn cancellation_pending() -> bool {
+    CANCEL_PENDING.load(Ordering::Relaxed)
+}
+
+pub(crate) fn handles_interrupt() -> bool {
+    HANDLES_INTERRUPT.load(Ordering::Relaxed)
+}
+
+#[derive(Debug)]
+pub(crate) struct Cancelled;
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("cancelled after DNS challenge cleanup")
+    }
+}
+
+impl std::error::Error for Cancelled {}
+
+pub async fn interruptible(
+    operation: impl Future<Output = Result<Option<Value>>>,
+) -> Result<Option<Value>> {
+    CANCEL_PENDING.store(false, Ordering::Relaxed);
+    HANDLES_INTERRUPT.store(true, Ordering::Relaxed);
+    tokio::pin!(operation);
+    let result = tokio::select! {
+        result = &mut operation => result,
+        signal = tokio::signal::ctrl_c() => {
+            if let Err(error) = signal {
+                Err(error.into())
+            } else if DNS_OPERATION.load(Ordering::Relaxed) {
+                CANCEL_PENDING.store(true, Ordering::Relaxed);
+                crate::progress::announce_cancellation();
+                match operation.await {
+                    Err(error) if error.is::<Cancelled>() => Ok(None),
+                    result => result,
+                }
+            } else {
+                Ok(None)
+            }
+        }
+    };
+    CANCEL_PENDING.store(false, Ordering::Relaxed);
+    HANDLES_INTERRUPT.store(false, Ordering::Relaxed);
+    result
+}
 
 pub fn parse_cli<T: clap::Parser + clap::CommandFactory>() -> T {
     let arguments: Vec<_> = env::args_os().collect();

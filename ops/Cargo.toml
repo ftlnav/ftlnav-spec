@@ -25,6 +25,6 @@ subtle = "2"
 tar = "0.4"
 tempfile = "3"
 terminal-ui-cliclack = { git = "https://github.com/JerrySkywalker/terminal-ui-contract.git", rev = "21be152a0522746781691339fba2b14ac2f42d4c" }
-tokio = { version = "1", features = ["fs", "io-util", "net", "process", "time"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "signal", "time"] }
 toml = "0.9"
 zip = { version = "6", default-features = false, features = ["deflate"] }
