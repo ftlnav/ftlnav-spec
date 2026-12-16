@@ -32,6 +32,8 @@ pub struct Options {
     pub domain: Option<String>,
     pub email: Option<String>,
     pub provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dns_tcp_only: Option<bool>,
     #[serde(default)]
     pub secret_files: BTreeMap<String, PathBuf>,
     pub http_address: Option<SocketAddr>,
@@ -240,6 +242,9 @@ impl<'a> Certificates<'a> {
                     .arg("--dns")
                     .arg(provider)
                     .args(["--dns.resolvers", "1.1.1.1:53,8.8.8.8:53"]);
+                if input.dns_tcp_only == Some(true) {
+                    command.env("LEGO_EXPERIMENTAL_DNS_TCP_ONLY", "true");
+                }
                 for (name, path) in files {
                     command.env(format!("{name}_FILE"), path);
                 }
