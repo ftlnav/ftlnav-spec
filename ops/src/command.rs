@@ -225,7 +225,10 @@ pub async fn certificate(
             let settings = layout.profiles(profile)?.section("cert")?;
             certificates.obtain(&explicit.apply(settings), true).await?
         }
-        CertificateAction::Renew => certificates.renew(true).await?,
+        CertificateAction::Renew => match certificates.renew(true).await? {
+            Some(paths) => paths,
+            None => return Ok(json!({"renewed": false, "reason": "external_pem"})),
+        },
         CertificateAction::Schedule => {
             return Ok(json!({"timer": certificates.install_timer().await?}));
         }

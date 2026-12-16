@@ -15,6 +15,7 @@ use tokio::process::Command;
 
 const KEY_LIMIT: u64 = 128 * 1024;
 const CERT_LIMIT: u64 = 512 * 1024;
+const EXTERNAL_PEM: &str = "external-pem";
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -63,9 +64,34 @@ impl<'a> Certificates<'a> {
         }
     }
 
-    pub fn retained_options(&self) -> Result<Options> {
+    async fn renewal_options(&self) -> Result<Options> {
         let raw = self.retained_settings()?;
-        toml::from_str(&raw).map_err(|_| anyhow::anyhow!("invalid stored ACME settings"))
+        let options: Options =
+            toml::from_str(&raw).map_err(|_| anyhow::anyhow!("invalid stored ACME settings"))?;
+        let domain = options
+            .domain
+            .as_deref()
+            .context("stored ACME domain is missing")?;
+        let paths = self.managed_paths();
+        // Older generations may pair an external certificate with stale ACME settings.
+        // An expired managed certificate can still be renewed for its own hostname.
+        openssl(
+            chain_command(paths.trust_ca.as_deref(), domain)?
+                .args(["-no_check_time", "-untrusted"])
+                .arg(&paths.certificate)
+                .arg(&paths.certificate),
+            "stored ACME domain and active certificate compatibility",
+        )
+        .await?;
+        Ok(options)
+    }
+
+    fn uses_external_pem(&self) -> Result<bool> {
+        match fs::symlink_metadata(self.root.join("active").join(EXTERNAL_PEM)) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error).context("read active certificate ownership"),
+        }
     }
 
     fn retained_settings(&self) -> Result<String> {
@@ -101,9 +127,7 @@ impl<'a> Certificates<'a> {
     ) -> Result<Paths> {
         validate_domain(host)?;
         let _lock = self.lock()?;
-        let settings = self.retained_settings().ok();
-        self.publish(cert, key, ca, host, settings.as_deref(), reload)
-            .await
+        self.publish(cert, key, ca, host, None, reload).await
     }
 
     pub async fn obtain(&self, input: &Options, reload: bool) -> Result<Paths> {
@@ -111,10 +135,13 @@ impl<'a> Certificates<'a> {
         self.obtain_locked(input, false, reload).await
     }
 
-    pub async fn renew(&self, reload: bool) -> Result<Paths> {
+    pub async fn renew(&self, reload: bool) -> Result<Option<Paths>> {
         let _lock = self.lock()?;
-        let options = self.retained_options()?;
-        self.obtain_locked(&options, true, reload).await
+        if self.uses_external_pem()? {
+            return Ok(None);
+        }
+        let options = self.renewal_options().await?;
+        self.obtain_locked(&options, true, reload).await.map(Some)
     }
 
     async fn obtain_locked(&self, input: &Options, renew: bool, reload: bool) -> Result<Paths> {
@@ -264,12 +291,12 @@ impl<'a> Certificates<'a> {
     }
 
     pub async fn install_timer(&self) -> Result<String> {
-        self.retained_options()?;
-        self.managed_paths()
-            .certificate
-            .is_file()
-            .then_some(())
-            .context("issue a certificate before scheduling renewal")?;
+        let _lock = self.lock()?;
+        ensure!(
+            !self.uses_external_pem()?,
+            "the active certificate is externally managed; issue an ACME certificate before scheduling renewal"
+        );
+        self.renewal_options().await?;
         Services::new(self.layout)?.install_renewal().await
     }
 
@@ -294,9 +321,16 @@ impl<'a> Certificates<'a> {
                 .as_ref()
                 .and_then(|path| bounded(path, CERT_LIMIT).ok())
                 == ca_bytes;
-        let active_settings =
-            private::read_secret(&self.root.join("active/acme.toml"), CERT_LIMIT).ok();
-        if same_material && active_settings.as_deref() == settings {
+        let existing_external = self.uses_external_pem()?;
+        let same_ownership = match settings {
+            Some(expected) => {
+                !existing_external
+                    && private::read_secret(&self.root.join("active/acme.toml"), CERT_LIMIT)
+                        .is_ok_and(|stored| stored == expected)
+            }
+            None => existing_external,
+        };
+        if same_material && same_ownership {
             verify(
                 &old_paths.certificate,
                 &old_paths.key,
@@ -323,6 +357,9 @@ impl<'a> Certificates<'a> {
         if let Some(settings) = settings {
             // Renewal settings must move with the certificate and key through activation.
             private::atomic(&root.join("acme.toml"), settings.as_bytes(), 0o600)?;
+        } else {
+            // This also suppresses fallback to pre-generation ACME settings.
+            private::atomic(&root.join(EXTERNAL_PEM), b"external\n", 0o600)?;
         }
         verify(&next.certificate, &next.key, next.trust_ca.as_deref(), host).await?;
         let services = Services::new(self.layout)?;
@@ -448,7 +485,7 @@ fn provider_secrets(
     Ok(files.clone())
 }
 
-pub async fn verify(cert: &Path, key: &Path, ca: Option<&Path>, host: &str) -> Result<String> {
+fn chain_command(ca: Option<&Path>, host: &str) -> Result<Command> {
     validate_domain(host)?;
     let host_flag = if host.parse::<std::net::IpAddr>().is_ok() {
         "-verify_ip"
@@ -460,8 +497,18 @@ pub async fn verify(cert: &Path, key: &Path, ca: Option<&Path>, host: &str) -> R
     if let Some(ca) = ca {
         chain.arg("-CAfile").arg(ca);
     }
-    chain.arg("-untrusted").arg(cert).arg(cert);
-    openssl(&mut chain, "certificate chain, validity and hostname").await?;
+    Ok(chain)
+}
+
+pub async fn verify(cert: &Path, key: &Path, ca: Option<&Path>, host: &str) -> Result<String> {
+    openssl(
+        chain_command(ca, host)?
+            .arg("-untrusted")
+            .arg(cert)
+            .arg(cert),
+        "certificate chain, validity and hostname",
+    )
+    .await?;
     let names = openssl(
         Command::new("openssl")
             .args(["x509", "-noout", "-ext", "subjectAltName", "-in"])
@@ -469,7 +516,7 @@ pub async fn verify(cert: &Path, key: &Path, ca: Option<&Path>, host: &str) -> R
         "certificate subject alternative names",
     )
     .await?;
-    let required = if host_flag == "-verify_ip" {
+    let required = if host.parse::<std::net::IpAddr>().is_ok() {
         "IP Address:"
     } else {
         "DNS:"
