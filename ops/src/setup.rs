@@ -1,7 +1,7 @@
 use crate::{
     certificate::{self, Certificates, Method, Options, Paths},
     instance::Layout,
-    private,
+    private, terminal,
 };
 use anyhow::{Context, Result, ensure};
 use reqwest::{Client, StatusCode, redirect::Policy};
@@ -111,6 +111,13 @@ impl Setup {
         }
     }
 
+    pub fn credential(&self) -> Option<&'static str> {
+        match &self.0 {
+            Plan::Acme { options, .. } if !options.secret_files.is_empty() => Some("****"),
+            _ => None,
+        }
+    }
+
     pub async fn apply(self, layout: &Layout, host: &str, reload: bool) -> Result<Paths> {
         let certificates = Certificates::new(layout);
         match self.0 {
@@ -147,9 +154,15 @@ impl Setup {
     }
 }
 
-pub async fn ask(layout: &Layout, host: &str, prompt: &Prompts) -> Result<Option<Setup>> {
+pub async fn ask(
+    layout: &Layout,
+    profile: Option<&Path>,
+    host: &str,
+    prompt: &Prompts,
+) -> Result<Option<Setup>> {
     certificate::validate_domain(host)?;
-    let choices = [
+    let proposed: Options = layout.profiles(profile)?.section("cert")?;
+    let mut choices = [
         (
             "cloudflare",
             "ACME DNS-01 with Cloudflare",
@@ -169,11 +182,24 @@ pub async fn ask(layout: &Layout, host: &str, prompt: &Prompts) -> Result<Option
         ("pem", "Import external PEM", "导入外部 PEM"),
         ("back", "Back", "返回"),
     ];
+    let proposed_method = match (proposed.method, proposed.provider.as_deref()) {
+        (Some(Method::Http), _) => Some("http"),
+        (Some(Method::Dns), Some("cloudflare")) => Some("cloudflare"),
+        (Some(Method::Dns), Some("dnsupdate")) => Some("rfc2136"),
+        (Some(Method::Dns), _) => Some("other"),
+        _ => None,
+    };
+    if let Some(index) = choices
+        .iter()
+        .position(|choice| Some(choice.0) == proposed_method)
+    {
+        choices.swap(0, index);
+    }
     while let Some(method) = (prompt.choose)("Certificate method", &choices)? {
         let attempt = match method {
             "back" => return Ok(None),
             "pem" => ask_pem(host, prompt).await,
-            _ => ask_managed(layout, host, method, prompt).await,
+            _ => ask_managed(layout, host, method, prompt, &proposed).await,
         };
         match attempt {
             Ok(Some(plan)) => {
@@ -189,7 +215,10 @@ pub async fn ask(layout: &Layout, host: &str, prompt: &Prompts) -> Result<Option
                 }
             }
             Ok(None) => return Ok(None),
-            Err(error) => eprintln!("Certificate setup: {error:#}"),
+            Err(error) => terminal::info(&format!(
+                "{} · {error:#}",
+                terminal::text("Certificate setup")
+            )),
         }
     }
     Ok(None)
@@ -234,8 +263,14 @@ async fn ask_managed(
     host: &str,
     method: &str,
     prompt: &Prompts,
+    proposed: &Options,
 ) -> Result<Option<Plan>> {
-    let Some(email) = (prompt.input)("ACME contact email", "", true)? else {
+    let Some(email) = (prompt.input)(
+        "ACME contact email",
+        proposed.email.as_deref().unwrap_or(""),
+        true,
+    )?
+    else {
         return Ok(None);
     };
     let email = email.trim().to_owned();
@@ -245,24 +280,46 @@ async fn ask_managed(
         email: Some(email),
         ..Options::default()
     };
-    let authorities = [
+    let mut authorities = [
         ("public", "Let's Encrypt", "Let's Encrypt"),
         ("private", "Controlled ACME CA", "私有 ACME CA"),
         ("back", "Cancel this choice", "取消此选择"),
     ];
+    if proposed.directory.is_some() {
+        authorities.swap(0, 1);
+    }
     match (prompt.choose)("Certificate authority", &authorities)? {
         Some("public") => {}
         Some("private") => {
-            let Some(directory) = (prompt.input)("HTTPS ACME directory URL", "", true)? else {
-                return Ok(None);
-            };
-            let Some(directory_ca) =
-                (prompt.input)("ACME server trust bundle (absolute path)", "", true)?
+            let Some(directory) = (prompt.input)(
+                "HTTPS ACME directory URL",
+                proposed.directory.as_deref().unwrap_or(""),
+                true,
+            )?
             else {
                 return Ok(None);
             };
-            let Some(issuer) =
-                (prompt.input)("Issued certificate trust bundle (absolute path)", "", true)?
+            let Some(directory_ca) = (prompt.input)(
+                "ACME server trust bundle (absolute path)",
+                proposed
+                    .directory_ca
+                    .as_deref()
+                    .and_then(Path::to_str)
+                    .unwrap_or(""),
+                true,
+            )?
+            else {
+                return Ok(None);
+            };
+            let Some(issuer) = (prompt.input)(
+                "Issued certificate trust bundle (absolute path)",
+                proposed
+                    .trust_ca
+                    .as_deref()
+                    .and_then(Path::to_str)
+                    .unwrap_or(""),
+                true,
+            )?
             else {
                 return Ok(None);
             };
@@ -271,7 +328,11 @@ async fn ask_managed(
             options.trust_ca = Some(file_path(issuer)?);
             let Some(archive) = (prompt.input)(
                 "Original pinned Lego archive for offline use (optional)",
-                "",
+                proposed
+                    .backend_archive
+                    .as_deref()
+                    .and_then(Path::to_str)
+                    .unwrap_or(""),
                 false,
             )?
             else {
@@ -292,32 +353,55 @@ async fn ask_managed(
             {
                 return Ok(None);
             }
-            let Some(address) = (prompt.input)("HTTP-01 bind address", "0.0.0.0:80", true)? else {
-                return Ok(None);
+            let suggested = proposed.http_address.map(|address| address.to_string());
+            let address = loop {
+                let Some(address) = (prompt.input)(
+                    "HTTP-01 bind address",
+                    suggested.as_deref().unwrap_or("0.0.0.0:80"),
+                    true,
+                )?
+                else {
+                    return Ok(None);
+                };
+                let address: SocketAddr =
+                    address.parse().context("invalid HTTP-01 bind address")?;
+                if address.port() != 0 && (options.directory.is_some() || address.port() == 80) {
+                    break address;
+                }
+                terminal::info(terminal::translate(
+                    terminal::locale(),
+                    "The public CA requires TCP port 80 for HTTP-01.",
+                    "公共 CA 的 HTTP-01 需要 TCP 80 端口。",
+                ));
             };
-            let address: SocketAddr = address.parse().context("invalid HTTP-01 bind address")?;
-            ensure!(
-                address.port() != 0 && (options.directory.is_some() || address.port() == 80),
-                "the public CA requires TCP port 80 for HTTP-01"
-            );
             TcpListener::bind(address)
                 .context("HTTP-01 bind failed; check port ownership or select DNS-01")?;
             options.method = Some(Method::Http);
             options.http_address = Some(address);
         }
         "cloudflare" => {
-            eprintln!(
-                "Cloudflare token permissions: Zone Read and DNS Edit, limited to the authorized zone."
-            );
-            let Some(zone) = (prompt.input)("Cloudflare zone", host, true)? else {
-                return Ok(None);
+            terminal::info(terminal::text(
+                "Use an authorized token with Zone Read and DNS Edit.",
+            ));
+            let zone = loop {
+                let Some(zone) = (prompt.input)(
+                    "Cloudflare zone",
+                    proposed.cloudflare_zone.as_deref().unwrap_or(host),
+                    true,
+                )?
+                else {
+                    return Ok(None);
+                };
+                let zone = zone.trim_end_matches('.').to_ascii_lowercase();
+                if certificate::validate_domain(&zone).is_ok() && in_zone(host, &zone) {
+                    break zone;
+                }
+                terminal::info(terminal::translate(
+                    terminal::locale(),
+                    "Enter a zone that contains the certificate hostname.",
+                    "请输入包含证书域名的 DNS 区域。",
+                ));
             };
-            let zone = zone.trim_end_matches('.').to_ascii_lowercase();
-            certificate::validate_domain(&zone)?;
-            ensure!(
-                in_zone(host, &zone),
-                "the certificate hostname is outside the selected zone"
-            );
             let shared = layout.config.join("credentials/cloudflare").join(&zone);
             let local = layout.state.join("credentials/cloudflare").join(&zone);
             let existing = if local.try_exists()? { &local } else { &shared };
@@ -363,7 +447,12 @@ async fn ask_managed(
                 }
                 "dnsupdate".to_owned()
             } else {
-                let Some(value) = (prompt.input)("Lego provider name", "", true)? else {
+                let Some(value) = (prompt.input)(
+                    "Lego provider name",
+                    proposed.provider.as_deref().unwrap_or(""),
+                    true,
+                )?
+                else {
                     return Ok(None);
                 };
                 value
@@ -389,9 +478,14 @@ async fn ask_managed(
             options.provider = Some(provider);
         }
     }
+    let stage = crate::progress::Progress::stage("Checking the ACME directory", "检查 ACME 目录");
     let terms = certificate::terms(&options).await?;
+    stage.finish();
     let label = if let Some(url) = &terms {
-        eprintln!("CA subscriber agreement\n{url}");
+        terminal::info(&format!(
+            "{}\n{url}",
+            terminal::text("CA subscriber agreement")
+        ));
         "Accept the CA subscriber agreement?"
     } else {
         ensure!(

@@ -1,10 +1,10 @@
-use crate::private;
+use crate::{private, progress::Progress};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io::{self, BufReader, IsTerminal, Read},
+    io::{self, BufReader, Read},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     time::Duration,
@@ -116,18 +116,16 @@ impl Release {
                 let mut destination = private::create_private(&blob)?;
                 copy_bounded(&mut source, &mut destination, MAX_ARCHIVE)?;
             }
-            None => {
-                if io::stderr().is_terminal() {
-                    eprintln!("Downloading {} {}", self.command, self.version);
-                }
-                download(self.url, &blob).await?;
-            }
+            None => self.download(&blob).await?,
         }
+        let verify = Progress::stage("Checking the fixed SHA-256", "校验固定 SHA-256");
         verify_checksum(&blob, self.sha256)?;
+        verify.finish();
         if let Some(path) = self.installed(cache)? {
             return Ok(path);
         }
         let output = staging.path().join("verified");
+        let install = Progress::stage("Installing the verified component", "安装已校验的组件");
         private::private_dir(&output)?;
         let executable = output.join(self.command);
         let mut destination = private::create_private(&executable)?;
@@ -156,11 +154,13 @@ impl Release {
         let final_directory = self.directory(cache);
         if let Err(error) = fs::rename(output, &final_directory) {
             if let Some(path) = self.installed(cache)? {
+                install.finish();
                 return Ok(path);
             }
             return Err(error).context("publish verified release");
         }
         File::open(cache)?.sync_all()?;
+        install.finish();
         Ok(final_directory.join(self.command))
     }
 
@@ -217,28 +217,87 @@ fn checksum(path: &Path) -> Result<String> {
     Ok(hex::encode(hash.finalize()))
 }
 
-async fn download(url: &str, path: &Path) -> Result<()> {
-    let client = reqwest::Client::builder()
-        .https_only(true)
-        .connect_timeout(Duration::from_secs(10))
-        .read_timeout(Duration::from_secs(30))
-        .timeout(Duration::from_secs(900))
-        .redirect(reqwest::redirect::Policy::limited(5))
-        .user_agent("ftlnav-ops")
-        .build()?;
-    match download_once(&client, url, path).await {
-        Err(error)
-            if error
-                .downcast_ref::<reqwest::Error>()
-                .is_some_and(retryable) =>
-        {
-            fs::remove_file(path).context("discard interrupted release download")?;
-            tokio::time::sleep(Duration::from_millis(750)).await;
-            download_once(&client, url, path)
-                .await
-                .context("retry the interrupted release download")
+impl Release {
+    async fn download(self, path: &Path) -> Result<()> {
+        let client = reqwest::Client::builder()
+            .https_only(true)
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(900))
+            .redirect(reqwest::redirect::Policy::limited(5))
+            .user_agent("ftlnav-ops")
+            .build()?;
+        match self.download_once(&client, path, false).await {
+            Err(error)
+                if error
+                    .downcast_ref::<reqwest::Error>()
+                    .is_some_and(retryable) =>
+            {
+                fs::remove_file(path).context("discard interrupted release download")?;
+                tokio::time::sleep(Duration::from_millis(750)).await;
+                self.download_once(&client, path, true)
+                    .await
+                    .context("retry the interrupted release download")
+            }
+            result => result,
         }
-        result => result,
+    }
+
+    async fn download_once(self, client: &reqwest::Client, path: &Path, retry: bool) -> Result<()> {
+        let file = private::create_private(path)?;
+        let mut file = tokio::fs::File::from_std(file);
+        let label = if retry {
+            "Retrying download"
+        } else {
+            "Downloading"
+        };
+        let translated = if retry {
+            "重试下载"
+        } else {
+            "正在下载"
+        };
+        let en = format!("{label} {} {}", self.command, self.version);
+        let zh = format!("{translated} {} {}", self.command, self.version);
+        let waiting = Progress::stage("Connecting to the release source", "连接组件发布源");
+        let response = client
+            .get(self.url)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status);
+        let mut response = match response {
+            Ok(response) => {
+                waiting.finish();
+                response
+            }
+            Err(error) => {
+                waiting.fail();
+                return Err(error.without_url().into());
+            }
+        };
+        let expected = response.content_length();
+        ensure!(
+            expected.is_none_or(|size| size <= MAX_ARCHIVE),
+            "release exceeds size limit"
+        );
+        let progress = Progress::download(&en, &zh, expected);
+        let mut count = 0_u64;
+        loop {
+            let bytes = match response.chunk().await {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => break,
+                Err(error) => {
+                    progress.fail();
+                    return Err(error.without_url().into());
+                }
+            };
+            count += bytes.len() as u64;
+            ensure!(count <= MAX_ARCHIVE, "release exceeds size limit");
+            file.write_all(&bytes).await?;
+            progress.advance(bytes.len() as u64);
+        }
+        file.sync_all().await?;
+        progress.finish();
+        Ok(())
     }
 }
 
@@ -250,26 +309,6 @@ fn retryable(error: &reqwest::Error) -> bool {
         || error
             .status()
             .is_some_and(|status| status.is_server_error())
-}
-
-async fn download_once(client: &reqwest::Client, url: &str, path: &Path) -> Result<()> {
-    let file = private::create_private(path)?;
-    let mut file = tokio::fs::File::from_std(file);
-    let mut response = client.get(url).send().await?.error_for_status()?;
-    ensure!(
-        response
-            .content_length()
-            .is_none_or(|size| size <= MAX_ARCHIVE),
-        "release exceeds size limit"
-    );
-    let mut count = 0_u64;
-    while let Some(bytes) = response.chunk().await? {
-        count += bytes.len() as u64;
-        ensure!(count <= MAX_ARCHIVE, "release exceeds size limit");
-        file.write_all(&bytes).await?;
-    }
-    file.sync_all().await?;
-    Ok(())
 }
 
 fn unpack_zip(input: File, member: &str, output: &mut File) -> Result<()> {

@@ -278,7 +278,7 @@ pub async fn certificate(
         }
         CertificateAction::Setup { host } => {
             let prompt = prompts.context("cert setup requires an interactive terminal")?;
-            let Some(setup) = crate::setup::ask(layout, &host, prompt).await? else {
+            let Some(setup) = crate::setup::ask(layout, profile, &host, prompt).await? else {
                 return Ok(json!({"updated":false}));
             };
             if (prompt.confirm)("Apply this certificate configuration to the selected instance?")?
