@@ -205,10 +205,10 @@ impl<'a> Certificates<'a> {
                 SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
             ));
         }
-        let acme = self.root.join(namespace);
+        let acme = self.root.join(&namespace);
         private::private_dir(&acme)?;
         let _account = if input.share_account {
-            Some(shared_account(self.layout, &acme, &directory, email)?)
+            Some(shared_account(self.layout, &acme, &namespace, email)?)
         } else {
             None
         };
@@ -500,10 +500,10 @@ impl<'a> Certificates<'a> {
     }
 }
 
-fn shared_account(layout: &Layout, acme: &Path, directory: &str, email: &str) -> Result<File> {
+fn shared_account(layout: &Layout, acme: &Path, namespace: &str, email: &str) -> Result<File> {
     use sha2::{Digest, Sha256};
 
-    let identity = hex::encode(Sha256::digest(format!("{directory}\n{email}")));
+    let identity = hex::encode(Sha256::digest(format!("{namespace}\n{email}")));
     let parent = layout.config.join("acme-accounts");
     private::private_dir(&parent)?;
     let root = parent.join(identity);
@@ -548,7 +548,12 @@ fn acme_directory(options: &Options) -> Result<(String, String)> {
             "the ACME directory must be HTTPS without credentials, query or fragment"
         );
         let digest = hex::encode(Sha256::digest(url.as_str().as_bytes()));
-        return Ok((url.to_string(), format!("directory-{}", &digest[..24])));
+        let prefix = if options.staging {
+            "staging-directory"
+        } else {
+            "directory"
+        };
+        return Ok((url.to_string(), format!("{prefix}-{}", &digest[..24])));
     }
     let (endpoint, namespace) = if options.staging {
         (
@@ -798,4 +803,23 @@ fn switch(root: &Path, generation: &Path) -> Result<()> {
     fs::rename(link, root.join("active"))?;
     File::open(root)?.sync_all()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staging_does_not_share_custom_ca_storage() -> Result<()> {
+        let mut options = Options {
+            directory: Some("https://ca.example.test/directory".to_owned()),
+            ..Options::default()
+        };
+        let (live, live_storage) = acme_directory(&options)?;
+        options.staging = true;
+        let (staging, staging_storage) = acme_directory(&options)?;
+        assert_eq!(live, staging);
+        assert_ne!(live_storage, staging_storage);
+        Ok(())
+    }
 }
