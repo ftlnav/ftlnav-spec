@@ -291,15 +291,7 @@ impl<'a> Certificates<'a> {
                         "ACME DNS 传播检测使用 UDP，可回退至 TCP",
                     )
                 };
-                if crate::terminal::interactive() {
-                    crate::terminal::info(crate::terminal::translate(
-                        crate::terminal::locale(),
-                        english,
-                        chinese,
-                    ));
-                } else {
-                    eprintln!("{english}");
-                }
+                crate::progress::notice(english, chinese);
                 command
                     .arg("--dns")
                     .arg(if rfc2136 { "httpreq" } else { provider })

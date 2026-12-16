@@ -31,6 +31,14 @@ pub(crate) fn announce_cancellation() {
     }
 }
 
+pub(crate) fn notice(english: &str, chinese: &str) {
+    if MODE.load(Ordering::Relaxed) == OFF {
+        eprintln!("{english}");
+    } else {
+        crate::terminal::info(translate(locale(), english, chinese));
+    }
+}
+
 pub fn configure(machine: bool, interactive: bool, no_animation: bool) {
     let mode = if machine {
         OFF
