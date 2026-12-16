@@ -2,6 +2,7 @@ use crate::{
     certificate::{self, Certificates, Method, Options, Paths},
     instance::{Layout, read_secret},
     lifecycle::{self, Services},
+    setup::{Prompts, Setup},
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Subcommand};
@@ -46,6 +47,42 @@ pub async fn service(layout: &Layout, action: ServiceAction) -> Result<Value> {
         ServiceAction::Enable => service.enable().await?,
     }
     Ok(serde_json::to_value(service.status().await?)?)
+}
+
+pub async fn finish_setup(layout: &Layout, install: bool) -> Value {
+    let managed = if install {
+        match service(
+            layout,
+            ServiceAction::Install {
+                enable: true,
+                start: true,
+            },
+        )
+        .await
+        {
+            Ok(value) => value,
+            Err(error) => {
+                json!({"status":"failed", "error":error.to_string(), "next":"service status"})
+            }
+        }
+    } else {
+        json!({"status":"configured", "next":"service install --enable --start"})
+    };
+    let certificates = Certificates::new(layout);
+    let renewal = match certificates.renewable() {
+        Ok(true) if managed.get("active") == Some(&Value::Bool(true)) => {
+            match certificates.install_timer().await {
+                Ok(timer) => json!({"timer": timer}),
+                Err(error) => {
+                    json!({"status": "failed", "error": error.to_string(), "next": "cert schedule"})
+                }
+            }
+        }
+        Ok(true) => json!({"status": "pending", "next": "cert schedule"}),
+        Ok(false) => json!({"status": "external_or_not_applicable"}),
+        Err(error) => json!({"status":"unknown", "error":error.to_string()}),
+    };
+    json!({"service": managed, "renewal": renewal})
 }
 
 #[derive(Args)]
@@ -132,8 +169,13 @@ pub enum CertificateAction {
         trust_ca: Option<PathBuf>,
     },
     Issue(AcmeArgs),
+    Setup {
+        #[arg(long)]
+        host: String,
+    },
     Renew,
     Schedule,
+    RotateCredential,
 }
 
 #[derive(Args)]
@@ -200,6 +242,7 @@ pub async fn certificate(
     layout: &Layout,
     profile: Option<&Path>,
     action: CertificateAction,
+    prompts: Option<&Prompts>,
 ) -> Result<Value> {
     let certificates = Certificates::new(layout);
     let paths = match action {
@@ -217,18 +260,45 @@ pub async fn certificate(
                     .await?,
                 ),
                 (false, Some(_)) => bail!("no managed certificate for this instance"),
-                _ => None,
+                (true, None) => Some(certificate::expiration(&paths.certificate).await?),
+                (false, None) => None,
             };
-            return Ok(json!({"managed": present, "expires_at": expiry, "paths": paths}));
+            let renewal = if certificates.renewable()? {
+                Services::new(layout)?.renewal_status().await?
+            } else {
+                None
+            };
+            return Ok(
+                json!({"managed": present, "expires_at": expiry, "paths": paths, "renewal": renewal}),
+            );
         }
         CertificateAction::Issue(explicit) => {
             let settings = layout.profiles(profile)?.section("cert")?;
             certificates.obtain(&explicit.apply(settings), true).await?
         }
+        CertificateAction::Setup { host } => {
+            let prompt = prompts.context("cert setup requires an interactive terminal")?;
+            let Some(setup) = crate::setup::ask(layout, &host, prompt).await? else {
+                return Ok(json!({"updated":false}));
+            };
+            if (prompt.confirm)("Apply this certificate configuration to the selected instance?")?
+                != Some(true)
+            {
+                return Ok(json!({"updated":false}));
+            }
+            setup.apply(layout, &host, true).await?
+        }
         CertificateAction::Renew => match certificates.renew(true).await? {
             Some(paths) => paths,
             None => return Ok(json!({"renewed": false, "reason": "external_pem"})),
         },
+        CertificateAction::RotateCredential => {
+            let prompts =
+                prompts.context("cert rotate-credential requires an interactive terminal")?;
+            let options = certificates.renewal_options()?;
+            let changed = crate::setup::rotate(layout, &options, prompts).await?;
+            return Ok(json!({"credential_updated": changed}));
+        }
         CertificateAction::Schedule => {
             return Ok(json!({"timer": certificates.install_timer().await?}));
         }
@@ -246,125 +316,25 @@ pub async fn certificate(
     Ok(serde_json::to_value(paths)?)
 }
 
-pub fn ask_acme(
-    domain: &str,
-    input: impl Fn(&str, &str, bool) -> Result<Option<String>>,
-    confirm: impl Fn(&str) -> Result<Option<bool>>,
-) -> Result<Option<Options>> {
-    let Some(challenge) = input("ACME challenge (dns or http)", "dns", true)? else {
-        return Ok(None);
-    };
-    let Some(email) = input("ACME contact email", "", true)? else {
-        return Ok(None);
-    };
-    let mut options = Options {
-        domain: Some(domain.to_owned()),
-        email: Some(email),
-        ..Options::default()
-    };
-    match challenge.as_str() {
-        "dns" => {
-            let Some(provider) = input("Lego DNS provider", "cloudflare", true)? else {
-                return Ok(None);
-            };
-            if provider == "cloudflare" {
-                let Some(path) = input(
-                    "Absolute path to the private Cloudflare DNS token file",
-                    "",
-                    true,
-                )?
-                else {
-                    return Ok(None);
-                };
-                options
-                    .secret_files
-                    .insert("CLOUDFLARE_DNS_API_TOKEN".to_owned(), PathBuf::from(path));
-                let Some(path) = input(
-                    "Separate Cloudflare Zone Read token file (optional)",
-                    "",
-                    false,
-                )?
-                else {
-                    return Ok(None);
-                };
-                if !path.is_empty() {
-                    options
-                        .secret_files
-                        .insert("CLOUDFLARE_ZONE_API_TOKEN".to_owned(), PathBuf::from(path));
-                }
-            } else {
-                let Some(settings) = input(
-                    "Provider credentials as NAME=/absolute/file, separated by commas",
-                    "",
-                    false,
-                )?
-                else {
-                    return Ok(None);
-                };
-                for setting in settings.split(',').filter(|value| !value.is_empty()) {
-                    let (name, file) = setting
-                        .split_once('=')
-                        .context("a provider credential requires NAME=/absolute/file")?;
-                    options
-                        .secret_files
-                        .insert(name.trim().to_owned(), PathBuf::from(file.trim()));
-                }
-            }
-            options.provider = Some(provider);
-            options.method = Some(Method::Dns);
-        }
-        "http" => {
-            let Some(address) = input("Authorized HTTP-01 bind address", "0.0.0.0:80", true)?
-            else {
-                return Ok(None);
-            };
-            options.http_address = Some(address.parse().context("invalid HTTP-01 bind address")?);
-            options.method = Some(Method::Http);
-        }
-        _ => bail!("choose dns or http"),
-    }
-    let Some(staging) = confirm("Use Let's Encrypt staging first?")? else {
-        return Ok(None);
-    };
-    options.staging = staging;
-    if staging {
-        let Some(path) = input(
-            "Absolute path to the Let's Encrypt staging CA bundle",
-            "",
-            true,
-        )?
-        else {
-            return Ok(None);
-        };
-        options.trust_ca = Some(PathBuf::from(path));
-    }
-    let Some(accepted) =
-        confirm("Accept the Let's Encrypt subscriber agreement (letsencrypt.org/repository)?")?
-    else {
-        return Ok(None);
-    };
-    if !accepted {
-        return Ok(None);
-    }
-    options.accept_terms = true;
-    Ok(Some(options))
-}
-
 pub async fn prepare_certificate(
     layout: &Layout,
     profile: Option<&Path>,
     default_domain: &str,
-    guided: Option<Options>,
+    guided: Option<Setup>,
 ) -> Result<Option<Paths>> {
     let certificates = Certificates::new(layout);
     let existing = certificates.managed_paths();
     if existing.certificate.is_file() && existing.key.is_file() {
         return Ok(Some(existing));
     }
-    let mut options: Options = match guided {
-        Some(input) => input,
-        None => layout.profiles(profile)?.section("cert")?,
-    };
+    if let Some(plan) = guided {
+        return plan.apply(layout, default_domain, false).await.map(Some);
+    }
+    let mut options: Options = layout.profiles(profile)?.section("cert")?;
+    ensure!(
+        !options.staging || options.method.is_none(),
+        "staging certificates cannot activate a service; run cert issue --staging to test separately"
+    );
     if options.method.is_none() {
         return Ok(None);
     }

@@ -70,6 +70,18 @@ pub(crate) fn atomic(path: &Path, data: &[u8], mode: u32) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn atomic_new(path: &Path, data: &[u8]) -> Result<()> {
+    let parent = path.parent().context("expected a destination directory")?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    temporary.write_all(data)?;
+    temporary.as_file().sync_all()?;
+    temporary
+        .persist_noclobber(path)
+        .map_err(|error| error.error)?;
+    File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
 pub(crate) fn create_private(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .read(true)

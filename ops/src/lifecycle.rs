@@ -128,6 +128,27 @@ impl<'a> Services<'a> {
         Ok(timer.0)
     }
 
+    pub async fn renewal_status(&self) -> Result<Option<String>> {
+        let (_, timer) = self.renewal()?;
+        let path = self.unit_path.with_file_name(&timer.0);
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        ensure!(
+            private::read_secret(&path, 8192)? == timer.1,
+            "unrelated renewal timer"
+        );
+        let result = systemctl(&[
+            "show",
+            &timer.0,
+            "--property=NextElapseUSecRealtime",
+            "--value",
+        ])
+        .await?;
+        let next = result.trim();
+        Ok((!next.is_empty() && next != "n/a").then(|| next.to_owned()))
+    }
+
     fn renewal(&self) -> Result<((String, String), (String, String))> {
         let stem = self.unit.trim_end_matches(".service");
         let service = format!("{stem}-renewal.service");
