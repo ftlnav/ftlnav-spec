@@ -42,7 +42,7 @@ struct Authority {
 }
 
 impl Authority {
-    async fn update(&self, change: &str, publish: bool) -> Result<()> {
+    async fn connect(&self) -> Result<(DnsExchange<TokioRuntimeProvider>, Worker)> {
         let (stream, sender) = TcpClientStream::new(
             self.address,
             None,
@@ -53,12 +53,16 @@ impl Authority {
         if let Some(signer) = &self.signer {
             transport = transport.with_signer(signer.clone());
         }
-        let (mut client, worker) = DnsExchange::<TokioRuntimeProvider>::from_stream(transport);
-        let worker = Worker(tokio::spawn(worker));
+        let (client, worker) = DnsExchange::<TokioRuntimeProvider>::from_stream(transport);
+        Ok((client, Worker(tokio::spawn(worker))))
+    }
+
+    async fn update(&self, change: &str, publish: bool) -> Result<()> {
         let zone = if let Some(zone) = self.zones.iter().find(|name| name.zone_of(&self.challenge))
         {
             zone.clone()
         } else {
+            let (mut client, _worker) = self.connect().await?;
             let response = client
                 .query(self.challenge.clone(), DNSClass::IN, RecordType::SOA)
                 .await?;
@@ -77,6 +81,8 @@ impl Authority {
                 })
                 .context("the update server did not return the challenge zone SOA")?
         };
+        // An authority may close the TCP connection after answering the SOA query.
+        let (mut client, _worker) = self.connect().await?;
         let record = Record::from_rdata(
             self.challenge.clone(),
             120,
@@ -91,7 +97,6 @@ impl Authority {
             response.response_code == ResponseCode::NoError,
             "the RFC2136 authority rejected the exact TXT update"
         );
-        drop(worker);
         Ok(())
     }
 }
