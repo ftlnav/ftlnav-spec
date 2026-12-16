@@ -391,15 +391,16 @@ async fn ask_managed(
     }
     let terms = certificate::terms(&options).await?;
     let label = if let Some(url) = &terms {
-        format!("Accept the CA subscriber agreement at {url}?")
+        eprintln!("CA subscriber agreement\n{url}");
+        "Accept the CA subscriber agreement?"
     } else {
         ensure!(
             options.directory.is_some(),
             "the public CA did not advertise subscriber agreement terms"
         );
-        "Confirm that you are authorized to register an account with the selected CA?".to_owned()
+        "Confirm that you are authorized to register an account with the selected CA?"
     };
-    if (prompt.confirm)(&label)? != Some(true) {
+    if (prompt.confirm)(label)? != Some(true) {
         return Ok(None);
     }
     options.accept_terms = true;
