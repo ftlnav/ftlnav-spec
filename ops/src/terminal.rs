@@ -502,7 +502,13 @@ pub fn summary(value: &Value) {
 
 fn append_summary(value: &Value, key: &str, depth: usize, lines: &mut Vec<String>) {
     let pad = "  ".repeat(depth);
-    let label = text(key);
+    let profile_field = key.strip_prefix("init.").unwrap_or(key);
+    let translated = text(profile_field);
+    let label = if translated == profile_field {
+        key
+    } else {
+        translated
+    };
     let sensitive = matches!(
         key,
         "token"
@@ -535,7 +541,14 @@ fn append_summary(value: &Value, key: &str, depth: usize, lines: &mut Vec<String
                 append_summary(value, "", depth + 1, lines);
             }
         }
-        Value::String(value) => lines.push(format!("{pad}{label}  {}", text(value))),
+        Value::String(value) => {
+            let display = match key {
+                "certificate" | "health" | "next" | "next_steps" | "phase" | "service"
+                | "service_state" | "source" | "state" | "status" => text(value),
+                _ => value,
+            };
+            lines.push(format!("{pad}{label}  {display}"));
+        }
         Value::Bool(_) | Value::Number(_) => {
             lines.push(format!("{pad}{label}  {}", text(&value.to_string())))
         }
