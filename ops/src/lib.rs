@@ -9,5 +9,8 @@ pub mod instance;
 pub mod invitation;
 pub mod lifecycle;
 mod private;
+pub mod progress;
 mod rfc2136;
 pub mod setup;
+pub mod terminal;
+mod terminal_text;

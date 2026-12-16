@@ -56,6 +56,10 @@ impl<'a> Services<'a> {
     }
 
     pub async fn install(&self) -> Result<()> {
+        let progress = crate::progress::Progress::stage(
+            "Installing the named user service",
+            "安装具名用户服务",
+        );
         private::open(&self.layout.state.join("instance.json"))?;
         private::private_dir(&self.runtime)?;
         let _lock = self.lock()?;
@@ -81,19 +85,29 @@ impl<'a> Services<'a> {
             private::atomic(&self.unit_path, definition.as_bytes(), 0o600)?;
         }
         systemctl(&["daemon-reload"]).await?;
+        progress.finish();
         Ok(())
     }
 
     pub async fn enable(&self) -> Result<()> {
+        let progress =
+            crate::progress::Progress::stage("Enabling the user service", "启用用户服务");
         self.require_owned_unit()?;
         systemctl(&["enable", &self.unit]).await?;
+        progress.finish();
         Ok(())
     }
 
     pub async fn start(&self) -> Result<()> {
+        let progress = crate::progress::Progress::stage(
+            "Starting the service and checking readiness",
+            "启动服务并等待就绪",
+        );
         self.require_owned_unit()?;
         systemctl(&["start", &self.unit]).await?;
-        self.wait_ready().await
+        self.wait_ready().await?;
+        progress.finish();
+        Ok(())
     }
 
     pub async fn stop(&self) -> Result<()> {
@@ -109,6 +123,10 @@ impl<'a> Services<'a> {
     }
 
     pub async fn install_renewal(&self) -> Result<String> {
+        let progress = crate::progress::Progress::stage(
+            "Enabling the certificate renewal timer",
+            "启用证书续期定时器",
+        );
         self.require_owned_unit()?;
         let _lock = self.lock()?;
         let (unit, timer) = self.renewal()?;
@@ -125,6 +143,7 @@ impl<'a> Services<'a> {
         }
         systemctl(&["daemon-reload"]).await?;
         systemctl(&["enable", "--now", &timer.0]).await?;
+        progress.finish();
         Ok(timer.0)
     }
 

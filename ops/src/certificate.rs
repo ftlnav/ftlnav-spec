@@ -347,6 +347,17 @@ impl<'a> Certificates<'a> {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        let progress = if matches!(method, Method::Dns) {
+            crate::progress::Progress::stage(
+                "Waiting for DNS-01 propagation, ACME validation and issuance",
+                "等待 DNS-01 传播、ACME 验证与签发",
+            )
+        } else {
+            crate::progress::Progress::stage(
+                "Waiting for HTTP-01 validation and ACME issuance",
+                "等待 HTTP-01 验证与 ACME 签发",
+            )
+        };
         let status = tokio::time::timeout(limit, command.status()).await;
         if let Some(challenge) = challenge {
             challenge.cleanup().await?;
@@ -357,8 +368,14 @@ impl<'a> Certificates<'a> {
             status.success(),
             "ACME attempt failed; check challenge reachability, DNS token scope and CA rate limits"
         );
+        progress.finish();
+        let progress = crate::progress::Progress::stage(
+            "Verifying the issued certificate",
+            "核验证书与信任链",
+        );
         if input.staging {
             verify(&leaf, &key, input.trust_ca.as_deref(), domain).await?;
+            progress.finish();
             return Ok(Paths {
                 certificate: leaf,
                 key,
@@ -366,15 +383,18 @@ impl<'a> Certificates<'a> {
             });
         }
         let settings = toml::to_string(&retained)?;
-        self.publish(
-            &leaf,
-            &key,
-            input.trust_ca.as_deref(),
-            domain,
-            Some(&settings),
-            reload,
-        )
-        .await
+        let paths = self
+            .publish(
+                &leaf,
+                &key,
+                input.trust_ca.as_deref(),
+                domain,
+                Some(&settings),
+                reload,
+            )
+            .await?;
+        progress.finish();
+        Ok(paths)
     }
 
     pub async fn install_timer(&self) -> Result<String> {
