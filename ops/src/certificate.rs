@@ -15,6 +15,8 @@ use tokio::process::Command;
 
 const KEY_LIMIT: u64 = 128 * 1024;
 const CERT_LIMIT: u64 = 512 * 1024;
+const EXTERNAL_PEM: &str = "external-pem";
+const MANAGED_ACME: &str = "acme-managed";
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -63,9 +65,44 @@ impl<'a> Certificates<'a> {
         }
     }
 
-    pub fn retained_options(&self) -> Result<Options> {
+    fn renewal_options(&self) -> Result<Options> {
         let raw = self.retained_settings()?;
-        toml::from_str(&raw).map_err(|_| anyhow::anyhow!("invalid stored ACME settings"))
+        let options: Options =
+            toml::from_str(&raw).map_err(|_| anyhow::anyhow!("invalid stored ACME settings"))?;
+        if !self.active_marker(MANAGED_ACME)? {
+            self.verify_legacy_ownership(&options)?;
+        }
+        Ok(options)
+    }
+
+    fn verify_legacy_ownership(&self, options: &Options) -> Result<()> {
+        let domain = options
+            .domain
+            .as_deref()
+            .context("stored ACME domain is missing")?;
+        validate_domain(domain)?;
+        let (_, namespace) = acme_directory(options)?;
+        let issued = self.root.join(namespace).join("certificates");
+        let paths = self.managed_paths();
+        let certificate = bounded(&paths.certificate, CERT_LIMIT)?;
+        let key = bounded(&paths.key, KEY_LIMIT)?;
+        // A legacy import could copy ACME settings even if the PEM came from another issuer.
+        ensure!(
+            bounded(&issued.join(format!("{domain}.crt")), CERT_LIMIT)
+                .is_ok_and(|stored| stored == certificate)
+                && bounded(&issued.join(format!("{domain}.key")), KEY_LIMIT)
+                    .is_ok_and(|stored| stored == key),
+            "cannot verify ACME ownership for the active certificate; use cert import or cert issue explicitly"
+        );
+        Ok(())
+    }
+
+    fn active_marker(&self, marker: &str) -> Result<bool> {
+        match fs::symlink_metadata(self.root.join("active").join(marker)) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error).context("read active certificate ownership"),
+        }
     }
 
     fn retained_settings(&self) -> Result<String> {
@@ -101,9 +138,7 @@ impl<'a> Certificates<'a> {
     ) -> Result<Paths> {
         validate_domain(host)?;
         let _lock = self.lock()?;
-        let settings = self.retained_settings().ok();
-        self.publish(cert, key, ca, host, settings.as_deref(), reload)
-            .await
+        self.publish(cert, key, ca, host, None, reload).await
     }
 
     pub async fn obtain(&self, input: &Options, reload: bool) -> Result<Paths> {
@@ -111,10 +146,13 @@ impl<'a> Certificates<'a> {
         self.obtain_locked(input, false, reload).await
     }
 
-    pub async fn renew(&self, reload: bool) -> Result<Paths> {
+    pub async fn renew(&self, reload: bool) -> Result<Option<Paths>> {
         let _lock = self.lock()?;
-        let options = self.retained_options()?;
-        self.obtain_locked(&options, true, reload).await
+        if self.active_marker(EXTERNAL_PEM)? {
+            return Ok(None);
+        }
+        let options = self.renewal_options()?;
+        self.obtain_locked(&options, true, reload).await.map(Some)
     }
 
     async fn obtain_locked(&self, input: &Options, renew: bool, reload: bool) -> Result<Paths> {
@@ -264,12 +302,12 @@ impl<'a> Certificates<'a> {
     }
 
     pub async fn install_timer(&self) -> Result<String> {
-        self.retained_options()?;
-        self.managed_paths()
-            .certificate
-            .is_file()
-            .then_some(())
-            .context("issue a certificate before scheduling renewal")?;
+        let _lock = self.lock()?;
+        ensure!(
+            !self.active_marker(EXTERNAL_PEM)?,
+            "the active certificate is externally managed; issue an ACME certificate before scheduling renewal"
+        );
+        self.renewal_options()?;
         Services::new(self.layout)?.install_renewal().await
     }
 
@@ -294,9 +332,15 @@ impl<'a> Certificates<'a> {
                 .as_ref()
                 .and_then(|path| bounded(path, CERT_LIMIT).ok())
                 == ca_bytes;
-        let active_settings =
-            private::read_secret(&self.root.join("active/acme.toml"), CERT_LIMIT).ok();
-        if same_material && active_settings.as_deref() == settings {
+        let same_ownership = match settings {
+            Some(expected) => {
+                self.active_marker(MANAGED_ACME)?
+                    && private::read_secret(&self.root.join("active/acme.toml"), CERT_LIMIT)
+                        .is_ok_and(|stored| stored == expected)
+            }
+            None => self.active_marker(EXTERNAL_PEM)?,
+        };
+        if same_material && same_ownership {
             verify(
                 &old_paths.certificate,
                 &old_paths.key,
@@ -323,6 +367,10 @@ impl<'a> Certificates<'a> {
         if let Some(settings) = settings {
             // Renewal settings must move with the certificate and key through activation.
             private::atomic(&root.join("acme.toml"), settings.as_bytes(), 0o600)?;
+            private::atomic(&root.join(MANAGED_ACME), b"managed\n", 0o600)?;
+        } else {
+            // This also suppresses fallback to pre-generation ACME settings.
+            private::atomic(&root.join(EXTERNAL_PEM), b"external\n", 0o600)?;
         }
         verify(&next.certificate, &next.key, next.trust_ca.as_deref(), host).await?;
         let services = Services::new(self.layout)?;
