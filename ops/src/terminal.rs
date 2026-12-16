@@ -538,13 +538,17 @@ fn append_summary(value: &Value, key: &str, depth: usize, lines: &mut Vec<String
                 lines.push(format!("{pad}{label}  ({})", rows.len()));
             }
             for value in rows {
-                append_summary(value, "", depth + 1, lines);
+                if let ("observation", Value::String(status)) = (key, value) {
+                    lines.push(format!("{pad}    {}", text(status)));
+                } else {
+                    append_summary(value, "", depth + 1, lines);
+                }
             }
         }
         Value::String(value) => {
             let display = match key {
-                "certificate" | "health" | "next" | "next_steps" | "phase" | "service"
-                | "service_state" | "source" | "state" | "status" => text(value),
+                "action" | "certificate" | "health" | "next" | "next_steps" | "phase"
+                | "service" | "service_state" | "source" | "state" | "status" => text(value),
                 _ => value,
             };
             lines.push(format!("{pad}{label}  {display}"));
