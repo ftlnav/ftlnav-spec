@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io::{self, BufReader, Read},
+    io::{self, BufReader, IsTerminal, Read},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     time::Duration,
@@ -116,7 +116,12 @@ impl Release {
                 let mut destination = private::create_private(&blob)?;
                 copy_bounded(&mut source, &mut destination, MAX_ARCHIVE)?;
             }
-            None => download(self.url, &blob).await?,
+            None => {
+                if io::stderr().is_terminal() {
+                    eprintln!("Downloading {} {}", self.command, self.version);
+                }
+                download(self.url, &blob).await?;
+            }
         }
         verify_checksum(&blob, self.sha256)?;
         if let Some(path) = self.installed(cache)? {
@@ -217,7 +222,7 @@ async fn download(url: &str, path: &Path) -> Result<()> {
         .https_only(true)
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(30))
-        .timeout(Duration::from_secs(240))
+        .timeout(Duration::from_secs(900))
         .redirect(reqwest::redirect::Policy::limited(5))
         .user_agent("ftlnav-ops")
         .build()?;
