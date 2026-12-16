@@ -428,6 +428,7 @@ fn in_zone(host: &str, zone: &str) -> bool {
 
 pub(crate) fn client() -> reqwest::ClientBuilder {
     Client::builder()
+        .user_agent(concat!("FTL-Nav/", env!("CARGO_PKG_VERSION")))
         .redirect(Policy::none())
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(15))
