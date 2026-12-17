@@ -123,13 +123,21 @@ impl<'a> Services<'a> {
     }
 
     pub async fn install_renewal(&self) -> Result<String> {
+        self.install_certificate_timer(false).await
+    }
+
+    pub async fn install_beacon_renewal(&self) -> Result<String> {
+        self.install_certificate_timer(true).await
+    }
+
+    async fn install_certificate_timer(&self, beacon: bool) -> Result<String> {
         let progress = crate::progress::Progress::stage(
             "Enabling the certificate renewal timer",
             "启用证书续期定时器",
         );
         self.require_owned_unit()?;
         let _lock = self.lock()?;
-        let (unit, timer) = self.renewal()?;
+        let (unit, timer) = self.renewal_variant(beacon)?;
         for (name, definition) in [&unit, &timer] {
             let path = self.unit_path.with_file_name(name);
             if path.try_exists()? {
@@ -169,15 +177,21 @@ impl<'a> Services<'a> {
     }
 
     fn renewal(&self) -> Result<((String, String), (String, String))> {
+        self.renewal_variant(false)
+    }
+
+    fn renewal_variant(&self, beacon: bool) -> Result<((String, String), (String, String))> {
         let stem = self.unit.trim_end_matches(".service");
-        let service = format!("{stem}-renewal.service");
-        let timer = format!("{stem}-renewal.timer");
+        let suffix = if beacon { "beacon-renewal" } else { "renewal" };
+        let service = format!("{stem}-{suffix}.service");
+        let timer = format!("{stem}-{suffix}.timer");
         let bin = systemd_argument(&self.binary)?;
         let state = systemd_argument(&self.layout.state)?;
         let definition = format!(
-            "[Unit]\nDescription=Renew the FTL Nav certificate for {}\nAfter=network-online.target\n\n[Service]\nType=oneshot\nExecStart={bin} --instance {name} --data-dir {state} cert renew\nUMask=0077\nNoNewPrivileges=yes\nTimeoutStartSec=40min\n",
+            "[Unit]\nDescription=Renew the FTL Nav certificate for {}\nAfter=network-online.target\n\n[Service]\nType=oneshot\nExecStart={bin} --instance {name} --data-dir {state} {command}\nUMask=0077\nNoNewPrivileges=yes\nTimeoutStartSec=40min\n",
             self.layout.name,
-            name = self.layout.name
+            name = self.layout.name,
+            command = if beacon { "beacon renew" } else { "cert renew" }
         );
         let schedule = format!(
             "[Unit]\nDescription=Check the FTL Nav certificate for renewal\n\n[Timer]\nOnCalendar=daily\nRandomizedDelaySec=4h\nPersistent=true\nUnit={service}\n\n[Install]\nWantedBy=timers.target\n"
@@ -187,8 +201,9 @@ impl<'a> Services<'a> {
     pub async fn uninstall(&self) -> Result<()> {
         self.require_owned_unit()?;
         let _lock = self.lock()?;
+        let (beacon_renewal, beacon_timer) = self.renewal_variant(true)?;
         let (renewal, timer) = self.renewal()?;
-        for (name, definition) in [&timer, &renewal] {
+        for (name, definition) in [&timer, &renewal, &beacon_timer, &beacon_renewal] {
             let path = self.unit_path.with_file_name(name);
             if path.try_exists()? {
                 ensure!(
@@ -197,14 +212,16 @@ impl<'a> Services<'a> {
                 );
             }
         }
-        if self.unit_path.with_file_name(&timer.0).try_exists()? {
-            systemctl(&["disable", "--now", &timer.0]).await?;
-            fs::remove_file(self.unit_path.with_file_name(&timer.0))?;
-        }
-        let renewal_path = self.unit_path.with_file_name(&renewal.0);
-        if renewal_path.try_exists()? {
-            systemctl(&["stop", &renewal.0]).await?;
-            fs::remove_file(renewal_path)?;
+        for (renewal, timer) in [(&renewal, &timer), (&beacon_renewal, &beacon_timer)] {
+            if self.unit_path.with_file_name(&timer.0).try_exists()? {
+                systemctl(&["disable", "--now", &timer.0]).await?;
+                fs::remove_file(self.unit_path.with_file_name(&timer.0))?;
+            }
+            let renewal_path = self.unit_path.with_file_name(&renewal.0);
+            if renewal_path.try_exists()? {
+                systemctl(&["stop", &renewal.0]).await?;
+                fs::remove_file(renewal_path)?;
+            }
         }
         systemctl(&["disable", "--now", &self.unit]).await?;
         fs::remove_file(&self.unit_path)?;
