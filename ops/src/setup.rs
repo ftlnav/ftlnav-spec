@@ -33,6 +33,23 @@ pub async fn manage(
     host: Option<&str>,
     prompt: &Prompts,
 ) -> Result<Option<serde_json::Value>> {
+    manage_with_certificate(layout, host, prompt, |action| {
+        crate::command::certificate(layout, profile, action, Some(prompt))
+    })
+    .await
+}
+
+/// Use the same maintenance menu with the product's listener activation path.
+pub async fn manage_with_certificate<F, Fut>(
+    layout: &Layout,
+    host: Option<&str>,
+    prompt: &Prompts,
+    certificate: F,
+) -> Result<Option<serde_json::Value>>
+where
+    F: FnOnce(crate::command::CertificateAction) -> Fut,
+    Fut: std::future::Future<Output = Result<serde_json::Value>>,
+{
     use crate::command::{self, CertificateAction, ServiceAction};
 
     let options = [
@@ -80,9 +97,7 @@ pub async fn manage(
                 Some("rotate") => CertificateAction::RotateCredential,
                 _ => return Ok(None),
             };
-            return command::certificate(layout, profile, action, Some(prompt))
-                .await
-                .map(Some);
+            return certificate(action).await.map(Some);
         }
         _ => return Ok(None),
     };
