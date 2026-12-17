@@ -59,7 +59,8 @@ impl Layout {
             Some(path) => (std::path::absolute(path)?, false),
             None => {
                 let old_root = name == "default" && root.join("instance.json").try_exists()?;
-                let old_share = legacy.join("instance.json").try_exists()?;
+                // XDG_STATE_HOME can itself be ~/.local/share. Count that path once.
+                let old_share = legacy != current && legacy.join("instance.json").try_exists()?;
                 let new = current.join("instance.json").try_exists()?;
                 ensure!(
                     [old_root, old_share, new]

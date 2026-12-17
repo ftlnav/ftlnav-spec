@@ -1,0 +1,8 @@
+{
+  "operation": "local_snapshot",
+  "version": 1,
+  "product": "hub",
+  "instance_id": "00000000-0000-4000-8000-000000000001",
+  "offset": 0,
+  "limit": 100
+}
