@@ -160,8 +160,22 @@ pub async fn ask(
     host: &str,
     prompt: &Prompts,
 ) -> Result<Option<Setup>> {
+    ask_for_section(layout, profile, host, prompt, "cert").await
+}
+
+pub async fn ask_for_section(
+    layout: &Layout,
+    profile: Option<&Path>,
+    host: &str,
+    prompt: &Prompts,
+    section: &str,
+) -> Result<Option<Setup>> {
     certificate::validate_domain(host)?;
-    let proposed: Options = layout.profiles(profile)?.section("cert")?;
+    ensure!(
+        matches!(section, "cert" | "beacon"),
+        "unsupported certificate profile section"
+    );
+    let proposed: Options = layout.profiles(profile)?.section(section)?;
     let mut choices = [
         (
             "cloudflare",

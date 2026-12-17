@@ -433,6 +433,28 @@ impl<'a> Certificates<'a> {
         self.active_marker(MANAGED_ACME)
     }
 
+    /// Return the relative active generation for a caller-managed, targeted
+    /// service reload. The generation is never an arbitrary filesystem path.
+    pub fn active_generation(&self) -> Result<PathBuf> {
+        let generation = fs::read_link(self.root.join("active"))
+            .context("read active certificate generation")?;
+        checked_generation(&self.root, &generation)?;
+        Ok(generation)
+    }
+
+    pub async fn restore_generation(&self, generation: &Path, host: &str) -> Result<()> {
+        let _lock = self.lock()?;
+        let prior = checked_generation(&self.root, generation)?;
+        verify(
+            &prior.certificate,
+            &prior.key,
+            prior.trust_ca.as_deref(),
+            host,
+        )
+        .await?;
+        switch(&self.root, generation)
+    }
+
     async fn publish(
         &self,
         cert: &Path,
@@ -831,14 +853,51 @@ pub(crate) fn validate_domain(host: &str) -> Result<()> {
     Ok(())
 }
 
-fn switch(root: &Path, generation: &Path) -> Result<()> {
+// Managed leaves are private regular files. Do not follow a substituted
+// generation directory, a linked leaf or a broken optional trust bundle.
+fn checked_generation(root: &Path, generation: &Path) -> Result<Paths> {
+    use std::os::unix::fs::MetadataExt;
     ensure!(
-        generation.components().count() == 1
-            && generation
-                .to_str()
-                .is_some_and(|value| value.starts_with("generation-")),
+        generation.file_name() == Some(generation.as_os_str())
+            && generation.to_str().is_some_and(|s| {
+                s.strip_prefix("generation-")
+                    .is_some_and(|suffix| !suffix.is_empty())
+            }),
         "invalid managed certificate generation"
     );
+    let directory = root.join(generation);
+    for dir in [root, &directory] {
+        let meta = fs::symlink_metadata(dir)?;
+        // SAFETY: geteuid takes no arguments.
+        ensure!(
+            meta.is_dir() && meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o022 == 0,
+            "unsafe managed certificate directory"
+        );
+    }
+    let certificate = directory.join("fullchain.pem");
+    let key = directory.join("privkey.pem");
+    private::open(&certificate)?;
+    private::open(&key)?;
+    for name in ["acme.toml", MANAGED_ACME, EXTERNAL_PEM, "ca.pem"] {
+        let path = directory.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {
+                private::open(&path)?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    let ca = directory.join("ca.pem");
+    Ok(Paths {
+        certificate,
+        key,
+        trust_ca: ca.try_exists()?.then_some(ca),
+    })
+}
+
+fn switch(root: &Path, generation: &Path) -> Result<()> {
+    checked_generation(root, generation)?;
     let staging = tempfile::tempdir_in(root)?;
     let link = staging.path().join("active");
     symlink(generation, &link)?;
@@ -850,6 +909,46 @@ fn switch(root: &Path, generation: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rollback_refuses_unsafe_generations_without_switching() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+        let good = Path::new("generation-good");
+        let dir = root.join(good);
+        private::private_dir(&dir)?;
+        private::atomic(&dir.join("fullchain.pem"), b"public", 0o600)?;
+        private::atomic(&dir.join("privkey.pem"), b"synthetic", 0o600)?;
+        switch(root, good)?;
+        symlink(good, root.join("generation-link"))?;
+        for invalid in [
+            "../generation-good",
+            "/generation-good",
+            "generation-link",
+            "generation-good/.",
+            "generation-",
+        ] {
+            assert!(switch(root, Path::new(invalid)).is_err());
+        }
+        let bad = root.join("generation-bad");
+        private::private_dir(&bad)?;
+        for leaf in ["fullchain.pem", "privkey.pem", "ca.pem", "acme.toml"] {
+            for name in ["fullchain.pem", "privkey.pem"] {
+                private::atomic(&bad.join(name), b"synthetic", 0o600)?;
+            }
+            let path = bad.join(leaf);
+            if path.exists() {
+                fs::remove_file(&path)?;
+            }
+            symlink(dir.join("privkey.pem"), &path)?;
+            assert!(switch(root, Path::new("generation-bad")).is_err());
+            fs::remove_file(path)?;
+        }
+        assert_eq!(fs::read_link(root.join("active"))?, good);
+        Ok(())
+    }
 
     #[test]
     fn staging_does_not_share_custom_ca_storage() -> Result<()> {
