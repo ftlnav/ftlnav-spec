@@ -1,0 +1,80 @@
+{
+  "result": {
+    "product": "outpost",
+    "instance_id": "00000000-0000-4000-8000-000000000002",
+    "version": 1,
+    "name": "Example outpost",
+    "product_version": "0.1.0-rc.6",
+    "observed_at": "2030-01-02T12:00:00Z",
+    "health": "ready",
+    "capabilities": [
+      "resources",
+      "pairs",
+      "endpoints",
+      "certificates",
+      "cores",
+      "beacon"
+    ],
+    "next_offset": null,
+    "resources": {
+      "source": "procfs",
+      "pid": 42,
+      "rss_bytes": null,
+      "cpu_ticks": 32
+    },
+    "pairs": [
+      {
+        "id": "00000000-0000-4000-8000-000000000003",
+        "peer_id": "00000000-0000-4000-8000-000000000001",
+        "status": "active",
+        "desired_revision": 4,
+        "acknowledged_revision": 3,
+        "last_seen": "2030-01-02T12:00:00Z",
+        "revocation_confirmed": false,
+        "grant": {
+          "id": "00000000-0000-4000-8000-000000000004",
+          "enabled": true,
+          "expires_at": "2030-02-01T00:00:00Z",
+          "endpoint_count": 1,
+          "max_authorizations": 8
+        }
+      }
+    ],
+    "endpoints": [
+      {
+        "id": "00000000-0000-4000-8000-000000000005",
+        "pair_id": null,
+        "label": "Edge",
+        "protocol": "vless_reality",
+        "host": "edge.example.test",
+        "port": 8443,
+        "health": "ready"
+      }
+    ],
+    "certificates": [
+      {
+        "role": "beacon",
+        "status": "current",
+        "expires_at": "2030-04-01T00:00:00Z"
+      }
+    ],
+    "cores": [
+      {
+        "endpoint_id": "00000000-0000-4000-8000-000000000005",
+        "engine": "xray",
+        "pid": 43,
+        "status": "ready"
+      }
+    ],
+    "beacon": {
+      "mode": "managed",
+      "status": "ready",
+      "port": 9443,
+      "server_name": "target.example.test"
+    },
+    "policy": null,
+    "users": [],
+    "devices": [],
+    "subscriptions": []
+  }
+}

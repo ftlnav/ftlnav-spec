@@ -1,0 +1,102 @@
+{
+  "result": {
+    "product": "hub",
+    "instance_id": "00000000-0000-4000-8000-000000000001",
+    "version": 1,
+    "name": "Example hub",
+    "product_version": "0.1.0-rc.6",
+    "observed_at": "2030-01-02T12:00:00Z",
+    "health": "ready",
+    "capabilities": [
+      "resources",
+      "pairs",
+      "endpoints",
+      "certificates",
+      "users",
+      "devices",
+      "policy",
+      "subscriptions"
+    ],
+    "next_offset": null,
+    "resources": {
+      "source": "procfs",
+      "pid": 42,
+      "rss_bytes": null,
+      "cpu_ticks": 32
+    },
+    "pairs": [
+      {
+        "id": "00000000-0000-4000-8000-000000000003",
+        "peer_id": "00000000-0000-4000-8000-000000000002",
+        "status": "active",
+        "desired_revision": 4,
+        "acknowledged_revision": 3,
+        "last_seen": "2030-01-02T12:00:00Z",
+        "revocation_confirmed": false,
+        "grant": {
+          "id": "00000000-0000-4000-8000-000000000004",
+          "enabled": true,
+          "expires_at": "2030-02-01T00:00:00Z",
+          "endpoint_count": 1,
+          "max_authorizations": 8
+        }
+      }
+    ],
+    "endpoints": [
+      {
+        "id": "00000000-0000-4000-8000-000000000005",
+        "pair_id": "00000000-0000-4000-8000-000000000003",
+        "label": "Edge",
+        "protocol": "vless_reality",
+        "host": "edge.example.test",
+        "port": 8443,
+        "health": "ready"
+      }
+    ],
+    "certificates": [
+      {
+        "role": "https",
+        "status": "current",
+        "expires_at": "2030-04-01T00:00:00Z"
+      }
+    ],
+    "cores": [],
+    "beacon": null,
+    "policy": {
+      "default_policy": "default-direct",
+      "source": "operator-verified",
+      "updated_at": "2030-01-02T12:00:00Z",
+      "status": "ready",
+      "rule_count": 5
+    },
+    "users": [
+      {
+        "id": "00000000-0000-4000-8000-000000000006",
+        "name": "Example",
+        "disabled": false,
+        "deleting": false
+      }
+    ],
+    "devices": [
+      {
+        "id": "00000000-0000-4000-8000-000000000007",
+        "user_id": "00000000-0000-4000-8000-000000000006",
+        "name": "Desk",
+        "disabled": false,
+        "revoked": false
+      }
+    ],
+    "subscriptions": [
+      {
+        "id": "00000000-0000-4000-8000-000000000008",
+        "device_id": "00000000-0000-4000-8000-000000000007",
+        "phase": "active",
+        "expires_at": null,
+        "expired": false,
+        "policy": "default-direct",
+        "enabled": true,
+        "binding_count": 1
+      }
+    ]
+  }
+}

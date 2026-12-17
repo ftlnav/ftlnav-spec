@@ -8,6 +8,7 @@ mod dns;
 pub mod instance;
 pub mod invitation;
 pub mod lifecycle;
+pub mod local_admin;
 mod private;
 pub mod progress;
 mod rfc2136;
