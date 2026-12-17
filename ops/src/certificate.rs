@@ -157,11 +157,20 @@ impl<'a> Certificates<'a> {
     }
 
     pub async fn renew(&self, reload: bool) -> Result<Option<Paths>> {
+        self.renew_for(reload, None).await
+    }
+
+    pub async fn renew_for(
+        &self,
+        reload: bool,
+        expected_host: Option<&str>,
+    ) -> Result<Option<Paths>> {
         let _lock = self.lock()?;
         if self.active_marker(EXTERNAL_PEM)? {
             return Ok(None);
         }
         let options = self.renewal_options()?;
+        check_listener(expected_host, options.domain.as_deref())?;
         self.obtain_locked(&options, true, reload).await.map(Some)
     }
 
@@ -850,6 +859,16 @@ pub(crate) fn validate_domain(host: &str) -> Result<()> {
             }),
         "certificate host must be a valid DNS name or IP address"
     );
+    Ok(())
+}
+
+pub(crate) fn check_listener(expected: Option<&str>, requested: Option<&str>) -> Result<()> {
+    if let Some(name) = expected {
+        ensure!(
+            requested.is_some_and(|host| host.eq_ignore_ascii_case(name)),
+            "certificate hostname differs from the configured listener"
+        );
+    }
     Ok(())
 }
 

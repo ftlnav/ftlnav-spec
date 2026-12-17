@@ -244,6 +244,41 @@ pub async fn certificate(
     action: CertificateAction,
     prompts: Option<&Prompts>,
 ) -> Result<Value> {
+    certificate_command(layout, profile, action, prompts, true, None).await
+}
+
+/// Publish verified material without restarting the enclosing service.
+/// The calling product is responsible for activating the affected listener,
+/// compensating any failed activation and serializing that transaction.
+/// Pass the configured hostname when a listener already uses these paths.
+pub async fn certificate_for_endpoint(
+    layout: &Layout,
+    profile: Option<&Path>,
+    action: CertificateAction,
+    prompts: Option<&Prompts>,
+    expected_host: Option<&str>,
+) -> Result<Value> {
+    ensure!(
+        matches!(
+            action,
+            CertificateAction::Import { .. }
+                | CertificateAction::Issue(_)
+                | CertificateAction::Setup { .. }
+                | CertificateAction::Renew
+        ),
+        "expected an endpoint certificate publication action"
+    );
+    certificate_command(layout, profile, action, prompts, false, expected_host).await
+}
+
+async fn certificate_command(
+    layout: &Layout,
+    profile: Option<&Path>,
+    action: CertificateAction,
+    prompts: Option<&Prompts>,
+    reload: bool,
+    expected_host: Option<&str>,
+) -> Result<Value> {
     let certificates = Certificates::new(layout);
     let paths = match action {
         CertificateAction::Status { host } => {
@@ -274,9 +309,12 @@ pub async fn certificate(
         }
         CertificateAction::Issue(explicit) => {
             let settings = layout.profiles(profile)?.section("cert")?;
-            certificates.obtain(&explicit.apply(settings), true).await?
+            let options = explicit.apply(settings);
+            certificate::check_listener(expected_host, options.domain.as_deref())?;
+            certificates.obtain(&options, reload).await?
         }
         CertificateAction::Setup { host } => {
+            certificate::check_listener(expected_host, Some(&host))?;
             let prompt = prompts.context("cert setup requires an interactive terminal")?;
             let Some(setup) = crate::setup::ask(layout, profile, &host, prompt).await? else {
                 return Ok(json!({"updated":false}));
@@ -286,9 +324,9 @@ pub async fn certificate(
             {
                 return Ok(json!({"updated":false}));
             }
-            setup.apply(layout, &host, true).await?
+            setup.apply(layout, &host, reload).await?
         }
-        CertificateAction::Renew => match certificates.renew(true).await? {
+        CertificateAction::Renew => match certificates.renew_for(reload, expected_host).await? {
             Some(paths) => paths,
             None => return Ok(json!({"renewed": false, "reason": "external_pem"})),
         },
@@ -308,12 +346,22 @@ pub async fn certificate(
             host,
             trust_ca,
         } => {
+            certificate::check_listener(expected_host, Some(&host))?;
             certificates
-                .import(&certificate, &key, trust_ca.as_deref(), &host, true)
+                .import(&certificate, &key, trust_ca.as_deref(), &host, reload)
                 .await?
         }
     };
     Ok(serde_json::to_value(paths)?)
+}
+
+#[test]
+fn live_certificate_must_match_the_bound_listener() {
+    let name = Some("edge.example.test");
+    assert!(certificate::check_listener(name, Some("EDGE.example.test")).is_ok());
+    assert!(certificate::check_listener(name, Some("other.example.test")).is_err());
+    assert!(certificate::check_listener(name, None).is_err());
+    assert!(certificate::check_listener(None, Some("initial.example.test")).is_ok());
 }
 
 pub async fn prepare_certificate(
