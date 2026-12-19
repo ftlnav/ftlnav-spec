@@ -1,0 +1,12 @@
+{
+  "request_id": "req-err-001",
+  "version": 2,
+  "instance_id": "00000000-0000-4000-8000-000000000001",
+  "schema_version": 1,
+  "revision": "rev:0123456789abcdef01234567",
+  "observed_at": "2026-12-19T12:00:00Z",
+  "error": {
+    "code": "revision_conflict",
+    "message": "instance state changed after planning; refresh and create a new plan"
+  }
+}

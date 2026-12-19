@@ -1,0 +1,8 @@
+{
+  "request_id": "req-cap-001",
+  "version": 2,
+  "product": "hub",
+  "instance_id": "00000000-0000-4000-8000-000000000001",
+  "method": "capabilities",
+  "params": {}
+}

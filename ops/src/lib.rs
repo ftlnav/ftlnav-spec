@@ -9,6 +9,7 @@ pub mod instance;
 pub mod invitation;
 pub mod lifecycle;
 pub mod local_admin;
+pub mod local_admin_v2;
 mod private;
 pub mod progress;
 mod rfc2136;
