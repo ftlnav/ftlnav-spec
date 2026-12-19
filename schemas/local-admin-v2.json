@@ -1,0 +1,154 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "FTL Nav Local Admin v2 frame",
+  "oneOf": [
+    { "$ref": "#/$defs/Request" },
+    { "$ref": "#/$defs/ResponseEnvelope" }
+  ],
+  "$defs": {
+    "Product": {
+      "type": "string",
+      "enum": ["hub", "outpost"]
+    },
+    "Method": {
+      "type": "string",
+      "enum": [
+        "capabilities",
+        "status",
+        "snapshot",
+        "health",
+        "diagnostics.summary",
+        "users.list",
+        "users.get",
+        "devices.list",
+        "devices.get",
+        "subscriptions.list",
+        "subscriptions.get",
+        "routing.policy",
+        "routing.list",
+        "rules.catalog",
+        "rules.search",
+        "rules.explain",
+        "federation.pairs",
+        "federation.grants",
+        "endpoints.list",
+        "endpoints.get",
+        "cores.catalog",
+        "certificates.status",
+        "beacon.status",
+        "lifecycle.status",
+        "operations.get",
+        "operations.list",
+        "operations.plan",
+        "operations.commit",
+        "operations.delivery"
+      ]
+    },
+    "Action": {
+      "type": "string",
+      "enum": [
+        "user.create",
+        "user.rename",
+        "user.set_enabled",
+        "user.delete",
+        "device.create",
+        "device.rename",
+        "device.set_enabled",
+        "device.revoke",
+        "subscription.onboard",
+        "subscription.create",
+        "subscription.edit",
+        "subscription.transition",
+        "subscription.rotate_url",
+        "subscription.rotate_credentials",
+        "subscription.export",
+        "routing.set_default",
+        "rules.refresh",
+        "rules.stage",
+        "rules.activate",
+        "rules.rollback",
+        "federation.invite",
+        "federation.invite_cancel",
+        "federation.approve",
+        "federation.join",
+        "federation.grant_upsert",
+        "federation.revoke_pair",
+        "endpoint.edit",
+        "core.use",
+        "core.rollback",
+        "certificate.renew",
+        "certificate.schedule",
+        "beacon.reload",
+        "beacon.renew",
+        "beacon.schedule",
+        "backup.create"
+      ]
+    },
+    "ErrorCode": {
+      "type": "string",
+      "enum": [
+        "invalid_request",
+        "wrong_instance",
+        "forbidden",
+        "not_supported",
+        "not_found",
+        "validation_failed",
+        "revision_conflict",
+        "plan_expired",
+        "plan_consumed",
+        "plan_mismatch",
+        "rate_limited",
+        "too_large",
+        "timeout",
+        "unavailable",
+        "outcome_unknown"
+      ]
+    },
+    "ErrorBody": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "message"],
+      "properties": {
+        "code": { "$ref": "#/$defs/ErrorCode" },
+        "message": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "retryable": { "type": "boolean" }
+      }
+    },
+    "Request": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["request_id", "version", "product", "instance_id", "method"],
+      "properties": {
+        "request_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "version": { "const": 2 },
+        "product": { "$ref": "#/$defs/Product" },
+        "instance_id": { "type": "string", "format": "uuid" },
+        "method": { "$ref": "#/$defs/Method" },
+        "params": { "type": "object" }
+      }
+    },
+    "ResponseEnvelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["request_id", "version", "instance_id", "schema_version", "revision", "observed_at"],
+      "properties": {
+        "request_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "version": { "const": 2 },
+        "instance_id": { "type": "string", "format": "uuid" },
+        "schema_version": { "const": 1 },
+        "revision": { "type": "string", "minLength": 1 },
+        "observed_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+        },
+        "result": {},
+        "error": { "$ref": "#/$defs/ErrorBody" }
+      },
+      "oneOf": [
+        { "required": ["result"], "not": { "required": ["error"] } },
+        { "required": ["error"], "not": { "required": ["result"] } }
+      ]
+    }
+  }
+}

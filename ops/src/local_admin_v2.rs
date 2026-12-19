@@ -1,0 +1,1460 @@
+//! Local Admin API v2 closed types, envelope validation, and atomic plan/commit
+//! coordination. Local Admin v1 remains strictly read-only and byte-compatible.
+use crate::private;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+use time::OffsetDateTime;
+
+pub const VERSION: u16 = 2;
+pub const SCHEMA_VERSION: u16 = 1;
+pub const MAX_REQUEST_BYTES: usize = 65_536;
+pub const MAX_RESPONSE_BYTES: usize = 1_048_576;
+pub const DEFAULT_PLAN_TTL_SECS: i64 = 300;
+pub const DEFAULT_DELIVERY_TTL_SECS: i64 = 180;
+const MAX_PENDING_PLANS: usize = 64;
+const MAX_DELIVERY_SLOTS: usize = 32;
+const MAX_OPERATIONS_HISTORY: usize = 512;
+const OPERATIONS_FILE: &str = "v2-operations.json";
+
+static ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Product {
+    Hub,
+    Outpost,
+}
+
+impl Product {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hub => "hub",
+            Self::Outpost => "outpost",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+pub enum Method {
+    #[serde(rename = "capabilities")]
+    Capabilities,
+    #[serde(rename = "status")]
+    Status,
+    #[serde(rename = "snapshot")]
+    Snapshot,
+    #[serde(rename = "health")]
+    Health,
+    #[serde(rename = "diagnostics.summary")]
+    DiagnosticsSummary,
+    #[serde(rename = "users.list")]
+    UsersList,
+    #[serde(rename = "users.get")]
+    UsersGet,
+    #[serde(rename = "devices.list")]
+    DevicesList,
+    #[serde(rename = "devices.get")]
+    DevicesGet,
+    #[serde(rename = "subscriptions.list")]
+    SubscriptionsList,
+    #[serde(rename = "subscriptions.get")]
+    SubscriptionsGet,
+    #[serde(rename = "routing.policy")]
+    RoutingPolicy,
+    #[serde(rename = "routing.list")]
+    RoutingList,
+    #[serde(rename = "rules.catalog")]
+    RulesCatalog,
+    #[serde(rename = "rules.search")]
+    RulesSearch,
+    #[serde(rename = "rules.explain")]
+    RulesExplain,
+    #[serde(rename = "federation.pairs")]
+    FederationPairs,
+    #[serde(rename = "federation.grants")]
+    FederationGrants,
+    #[serde(rename = "endpoints.list")]
+    EndpointsList,
+    #[serde(rename = "endpoints.get")]
+    EndpointsGet,
+    #[serde(rename = "cores.catalog")]
+    CoresCatalog,
+    #[serde(rename = "certificates.status")]
+    CertificatesStatus,
+    #[serde(rename = "beacon.status")]
+    BeaconStatus,
+    #[serde(rename = "lifecycle.status")]
+    LifecycleStatus,
+    #[serde(rename = "operations.get")]
+    OperationsGet,
+    #[serde(rename = "operations.list")]
+    OperationsList,
+    #[serde(rename = "operations.plan")]
+    OperationsPlan,
+    #[serde(rename = "operations.commit")]
+    OperationsCommit,
+    #[serde(rename = "operations.delivery")]
+    OperationsDelivery,
+}
+
+impl Method {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Capabilities => "capabilities",
+            Self::Status => "status",
+            Self::Snapshot => "snapshot",
+            Self::Health => "health",
+            Self::DiagnosticsSummary => "diagnostics.summary",
+            Self::UsersList => "users.list",
+            Self::UsersGet => "users.get",
+            Self::DevicesList => "devices.list",
+            Self::DevicesGet => "devices.get",
+            Self::SubscriptionsList => "subscriptions.list",
+            Self::SubscriptionsGet => "subscriptions.get",
+            Self::RoutingPolicy => "routing.policy",
+            Self::RoutingList => "routing.list",
+            Self::RulesCatalog => "rules.catalog",
+            Self::RulesSearch => "rules.search",
+            Self::RulesExplain => "rules.explain",
+            Self::FederationPairs => "federation.pairs",
+            Self::FederationGrants => "federation.grants",
+            Self::EndpointsList => "endpoints.list",
+            Self::EndpointsGet => "endpoints.get",
+            Self::CoresCatalog => "cores.catalog",
+            Self::CertificatesStatus => "certificates.status",
+            Self::BeaconStatus => "beacon.status",
+            Self::LifecycleStatus => "lifecycle.status",
+            Self::OperationsGet => "operations.get",
+            Self::OperationsList => "operations.list",
+            Self::OperationsPlan => "operations.plan",
+            Self::OperationsCommit => "operations.commit",
+            Self::OperationsDelivery => "operations.delivery",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+pub enum Action {
+    #[serde(rename = "user.create")]
+    UserCreate,
+    #[serde(rename = "user.rename")]
+    UserRename,
+    #[serde(rename = "user.set_enabled")]
+    UserSetEnabled,
+    #[serde(rename = "user.delete")]
+    UserDelete,
+    #[serde(rename = "device.create")]
+    DeviceCreate,
+    #[serde(rename = "device.rename")]
+    DeviceRename,
+    #[serde(rename = "device.set_enabled")]
+    DeviceSetEnabled,
+    #[serde(rename = "device.revoke")]
+    DeviceRevoke,
+    #[serde(rename = "subscription.onboard")]
+    SubscriptionOnboard,
+    #[serde(rename = "subscription.create")]
+    SubscriptionCreate,
+    #[serde(rename = "subscription.edit")]
+    SubscriptionEdit,
+    #[serde(rename = "subscription.transition")]
+    SubscriptionTransition,
+    #[serde(rename = "subscription.rotate_url")]
+    SubscriptionRotateUrl,
+    #[serde(rename = "subscription.rotate_credentials")]
+    SubscriptionRotateCredentials,
+    #[serde(rename = "subscription.export")]
+    SubscriptionExport,
+    #[serde(rename = "routing.set_default")]
+    RoutingSetDefault,
+    #[serde(rename = "rules.refresh")]
+    RulesRefresh,
+    #[serde(rename = "rules.stage")]
+    RulesStage,
+    #[serde(rename = "rules.activate")]
+    RulesActivate,
+    #[serde(rename = "rules.rollback")]
+    RulesRollback,
+    #[serde(rename = "federation.invite")]
+    FederationInvite,
+    #[serde(rename = "federation.invite_cancel")]
+    FederationInviteCancel,
+    #[serde(rename = "federation.approve")]
+    FederationApprove,
+    #[serde(rename = "federation.join")]
+    FederationJoin,
+    #[serde(rename = "federation.grant_upsert")]
+    FederationGrantUpsert,
+    #[serde(rename = "federation.revoke_pair")]
+    FederationRevokePair,
+    #[serde(rename = "endpoint.edit")]
+    EndpointEdit,
+    #[serde(rename = "core.use")]
+    CoreUse,
+    #[serde(rename = "core.rollback")]
+    CoreRollback,
+    #[serde(rename = "certificate.renew")]
+    CertificateRenew,
+    #[serde(rename = "certificate.schedule")]
+    CertificateSchedule,
+    #[serde(rename = "beacon.reload")]
+    BeaconReload,
+    #[serde(rename = "beacon.renew")]
+    BeaconRenew,
+    #[serde(rename = "beacon.schedule")]
+    BeaconSchedule,
+    #[serde(rename = "backup.create")]
+    BackupCreate,
+}
+
+impl Action {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::UserCreate => "user.create",
+            Self::UserRename => "user.rename",
+            Self::UserSetEnabled => "user.set_enabled",
+            Self::UserDelete => "user.delete",
+            Self::DeviceCreate => "device.create",
+            Self::DeviceRename => "device.rename",
+            Self::DeviceSetEnabled => "device.set_enabled",
+            Self::DeviceRevoke => "device.revoke",
+            Self::SubscriptionOnboard => "subscription.onboard",
+            Self::SubscriptionCreate => "subscription.create",
+            Self::SubscriptionEdit => "subscription.edit",
+            Self::SubscriptionTransition => "subscription.transition",
+            Self::SubscriptionRotateUrl => "subscription.rotate_url",
+            Self::SubscriptionRotateCredentials => "subscription.rotate_credentials",
+            Self::SubscriptionExport => "subscription.export",
+            Self::RoutingSetDefault => "routing.set_default",
+            Self::RulesRefresh => "rules.refresh",
+            Self::RulesStage => "rules.stage",
+            Self::RulesActivate => "rules.activate",
+            Self::RulesRollback => "rules.rollback",
+            Self::FederationInvite => "federation.invite",
+            Self::FederationInviteCancel => "federation.invite_cancel",
+            Self::FederationApprove => "federation.approve",
+            Self::FederationJoin => "federation.join",
+            Self::FederationGrantUpsert => "federation.grant_upsert",
+            Self::FederationRevokePair => "federation.revoke_pair",
+            Self::EndpointEdit => "endpoint.edit",
+            Self::CoreUse => "core.use",
+            Self::CoreRollback => "core.rollback",
+            Self::CertificateRenew => "certificate.renew",
+            Self::CertificateSchedule => "certificate.schedule",
+            Self::BeaconReload => "beacon.reload",
+            Self::BeaconRenew => "beacon.renew",
+            Self::BeaconSchedule => "beacon.schedule",
+            Self::BackupCreate => "backup.create",
+        }
+    }
+
+    pub fn hub_supported() -> &'static [Action] {
+        &[
+            Self::UserCreate,
+            Self::UserRename,
+            Self::UserSetEnabled,
+            Self::UserDelete,
+            Self::DeviceCreate,
+            Self::DeviceRename,
+            Self::DeviceSetEnabled,
+            Self::DeviceRevoke,
+            Self::SubscriptionOnboard,
+            Self::SubscriptionCreate,
+            Self::SubscriptionEdit,
+            Self::SubscriptionTransition,
+            Self::SubscriptionRotateUrl,
+            Self::SubscriptionRotateCredentials,
+            Self::SubscriptionExport,
+            Self::RoutingSetDefault,
+            Self::RulesRefresh,
+            Self::RulesStage,
+            Self::RulesActivate,
+            Self::RulesRollback,
+            Self::FederationInvite,
+            Self::FederationInviteCancel,
+            Self::FederationApprove,
+            Self::FederationRevokePair,
+            Self::CertificateRenew,
+            Self::CertificateSchedule,
+            Self::BackupCreate,
+        ]
+    }
+
+    pub fn outpost_supported() -> &'static [Action] {
+        &[
+            Self::FederationJoin,
+            Self::FederationGrantUpsert,
+            Self::FederationRevokePair,
+            Self::EndpointEdit,
+            Self::CoreUse,
+            Self::CoreRollback,
+            Self::CertificateRenew,
+            Self::CertificateSchedule,
+            Self::BeaconReload,
+            Self::BeaconRenew,
+            Self::BeaconSchedule,
+            Self::BackupCreate,
+        ]
+    }
+
+    pub fn is_high_risk(self) -> bool {
+        matches!(
+            self,
+            Self::UserDelete
+                | Self::DeviceRevoke
+                | Self::SubscriptionTransition
+                | Self::SubscriptionRotateUrl
+                | Self::SubscriptionRotateCredentials
+                | Self::RulesActivate
+                | Self::RulesRollback
+                | Self::FederationApprove
+                | Self::FederationGrantUpsert
+                | Self::FederationRevokePair
+                | Self::EndpointEdit
+                | Self::CoreUse
+                | Self::CoreRollback
+                | Self::CertificateRenew
+                | Self::BeaconReload
+                | Self::BeaconRenew
+        )
+    }
+
+    pub fn supports_delivery(self) -> bool {
+        matches!(
+            self,
+            Self::SubscriptionOnboard
+                | Self::SubscriptionCreate
+                | Self::SubscriptionRotateUrl
+                | Self::SubscriptionExport
+                | Self::FederationInvite
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    InvalidRequest,
+    WrongInstance,
+    Forbidden,
+    NotSupported,
+    NotFound,
+    ValidationFailed,
+    RevisionConflict,
+    PlanExpired,
+    PlanConsumed,
+    PlanMismatch,
+    RateLimited,
+    TooLarge,
+    Timeout,
+    Unavailable,
+    OutcomeUnknown,
+}
+
+impl ErrorCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidRequest => "invalid_request",
+            Self::WrongInstance => "wrong_instance",
+            Self::Forbidden => "forbidden",
+            Self::NotSupported => "not_supported",
+            Self::NotFound => "not_found",
+            Self::ValidationFailed => "validation_failed",
+            Self::RevisionConflict => "revision_conflict",
+            Self::PlanExpired => "plan_expired",
+            Self::PlanConsumed => "plan_consumed",
+            Self::PlanMismatch => "plan_mismatch",
+            Self::RateLimited => "rate_limited",
+            Self::TooLarge => "too_large",
+            Self::Timeout => "timeout",
+            Self::Unavailable => "unavailable",
+            Self::OutcomeUnknown => "outcome_unknown",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ErrorBody {
+    pub code: ErrorCode,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retryable: Option<bool>,
+}
+
+impl ErrorBody {
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: sanitize_message(&message.into()),
+            retryable: matches!(
+                code,
+                ErrorCode::RateLimited
+                    | ErrorCode::Timeout
+                    | ErrorCode::Unavailable
+                    | ErrorCode::OutcomeUnknown
+            )
+            .then_some(true),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    pub request_id: String,
+    pub version: u16,
+    pub product: Product,
+    pub instance_id: String,
+    pub method: Method,
+    #[serde(default = "empty_object")]
+    pub params: Value,
+}
+
+fn empty_object() -> Value {
+    Value::Object(serde_json::Map::new())
+}
+
+impl Request {
+    pub fn validate(&self) -> Result<(), ErrorBody> {
+        if self.version != VERSION {
+            return Err(ErrorBody::new(
+                ErrorCode::NotSupported,
+                "requested local admin version is not supported",
+            ));
+        }
+        if !valid_id(&self.request_id, 64) {
+            return Err(ErrorBody::new(
+                ErrorCode::InvalidRequest,
+                "request_id must be 1-64 safe ASCII characters",
+            ));
+        }
+        if !is_uuid(&self.instance_id) {
+            return Err(ErrorBody::new(
+                ErrorCode::InvalidRequest,
+                "instance_id must be a canonical UUID",
+            ));
+        }
+        if !self.params.is_object() {
+            return Err(ErrorBody::new(
+                ErrorCode::InvalidRequest,
+                "params must be a JSON object",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn check_instance(&self, product: Product, instance_id: &str) -> Result<(), ErrorBody> {
+        if self.product != product || self.instance_id != instance_id {
+            return Err(ErrorBody::new(
+                ErrorCode::WrongInstance,
+                "product or instance identity does not match",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResponseEnvelope {
+    pub request_id: String,
+    pub version: u16,
+    pub instance_id: String,
+    pub schema_version: u16,
+    pub revision: String,
+    pub observed_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ErrorBody>,
+}
+
+impl ResponseEnvelope {
+    pub fn ok(
+        request_id: String,
+        instance_id: String,
+        revision: String,
+        observed_at: String,
+        result: Value,
+    ) -> Self {
+        Self {
+            request_id,
+            version: VERSION,
+            instance_id,
+            schema_version: SCHEMA_VERSION,
+            revision,
+            observed_at,
+            result: Some(result),
+            error: None,
+        }
+    }
+
+    pub fn err(
+        request_id: String,
+        instance_id: String,
+        revision: String,
+        observed_at: String,
+        error: ErrorBody,
+    ) -> Self {
+        Self {
+            request_id,
+            version: VERSION,
+            instance_id,
+            schema_version: SCHEMA_VERSION,
+            revision,
+            observed_at,
+            result: None,
+            error: Some(error),
+        }
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, ErrorBody> {
+        let bytes = serde_json::to_vec(self)
+            .map_err(|_| ErrorBody::new(ErrorCode::Unavailable, "could not encode response"))?;
+        if bytes.len() > MAX_RESPONSE_BYTES {
+            return Err(ErrorBody::new(
+                ErrorCode::TooLarge,
+                "response exceeds 1 MiB transport bound",
+            ));
+        }
+        Ok(bytes)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapabilitiesResult {
+    pub api_versions: Vec<u16>,
+    pub schema_version: u16,
+    pub product: Product,
+    pub instance_id: String,
+    pub name: String,
+    pub product_version: String,
+    pub read_methods: Vec<Method>,
+    pub write_actions: Vec<Action>,
+    pub controlled_cli_only: Vec<String>,
+    pub permissions: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListParams {
+    #[serde(default)]
+    pub offset: u32,
+    #[serde(default = "default_limit")]
+    pub limit: u16,
+    #[serde(default)]
+    pub cursor: Option<String>,
+    #[serde(default)]
+    pub search: Option<String>,
+}
+
+fn default_limit() -> u16 {
+    50
+}
+
+impl ListParams {
+    pub fn validate(&self) -> Result<usize, ErrorBody> {
+        if !(1..=100).contains(&self.limit) || self.offset > 1_000_000 {
+            return Err(ErrorBody::new(
+                ErrorCode::InvalidRequest,
+                "pagination offset or limit out of bounds",
+            ));
+        }
+        if let Some(search) = &self.search
+            && search.len() > 128
+        {
+            return Err(ErrorBody::new(
+                ErrorCode::ValidationFailed,
+                "search query exceeds 128 bytes",
+            ));
+        }
+        if let Some(cursor) = &self.cursor {
+            let parsed = cursor.parse::<u32>().map_err(|_| {
+                ErrorBody::new(ErrorCode::InvalidRequest, "invalid pagination cursor")
+            })?;
+            if parsed > 1_000_000 {
+                return Err(ErrorBody::new(
+                    ErrorCode::InvalidRequest,
+                    "pagination cursor out of bounds",
+                ));
+            }
+            return Ok(parsed as usize);
+        }
+        Ok(self.offset as usize)
+    }
+
+    pub fn page<T>(&self, items: Vec<T>) -> Result<(Vec<T>, Option<String>, usize), ErrorBody> {
+        let start = self.validate()?;
+        let total = items.len();
+        let limit = usize::from(self.limit);
+        let page: Vec<T> = items.into_iter().skip(start).take(limit).collect();
+        let next = if start + page.len() < total {
+            Some((start + page.len()).to_string())
+        } else {
+            None
+        };
+        Ok((page, next, total))
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdParams {
+    pub id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RulesSearchParams {
+    pub set: String,
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub offset: usize,
+    #[serde(default = "default_rules_limit")]
+    pub limit: usize,
+}
+
+fn default_rules_limit() -> usize {
+    25
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RulesExplainParams {
+    pub target: String,
+    #[serde(default)]
+    pub policy: Option<String>,
+    #[serde(default)]
+    pub subscription_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanParams {
+    pub actor_id: String,
+    pub session_id: String,
+    pub action: Action,
+    #[serde(default)]
+    pub resource_id: Option<String>,
+    #[serde(default)]
+    pub if_revision: Option<String>,
+    #[serde(default)]
+    pub if_digest: Option<String>,
+    pub idempotency_key: String,
+    #[serde(default = "empty_object")]
+    pub payload: Value,
+}
+
+impl PlanParams {
+    pub fn validate(&self) -> Result<(), ErrorBody> {
+        if !valid_id(&self.actor_id, 64)
+            || !valid_id(&self.session_id, 64)
+            || !valid_id(&self.idempotency_key, 96)
+        {
+            return Err(ErrorBody::new(
+                ErrorCode::ValidationFailed,
+                "actor_id, session_id, and idempotency_key must be non-empty safe identifiers",
+            ));
+        }
+        if let Some(res) = &self.resource_id
+            && !valid_id(res, 96)
+        {
+            return Err(ErrorBody::new(
+                ErrorCode::ValidationFailed,
+                "resource_id contains invalid characters",
+            ));
+        }
+        if !self.payload.is_object() {
+            return Err(ErrorBody::new(
+                ErrorCode::ValidationFailed,
+                "plan payload must be a JSON object",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanImpact {
+    pub summary: String,
+    pub affected_objects: Vec<String>,
+    pub affects_connections: bool,
+    pub requires_restart: bool,
+    pub diff: Value,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanResult {
+    pub plan_id: String,
+    pub action: Action,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_id: Option<String>,
+    pub expected_revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_digest: Option<String>,
+    pub payload_digest: String,
+    pub expires_at: String,
+    pub confirmation_required: bool,
+    pub high_risk: bool,
+    pub impact: PlanImpact,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommitParams {
+    pub actor_id: String,
+    pub session_id: String,
+    pub plan_id: String,
+    pub idempotency_key: String,
+    #[serde(default)]
+    pub expected_revision: Option<String>,
+    #[serde(default)]
+    pub expected_digest: Option<String>,
+    #[serde(default)]
+    pub confirm: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeliveryParams {
+    pub actor_id: String,
+    pub session_id: String,
+    pub operation_id: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperationState {
+    Planned,
+    Running,
+    Succeeded,
+    Failed,
+    Conflict,
+    Pending,
+    OutcomeUnknown,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperationRecord {
+    pub operation_id: String,
+    pub plan_id: String,
+    pub idempotency_key: String,
+    pub actor_id: String,
+    pub action: Action,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_id: Option<String>,
+    pub state: OperationState,
+    pub created_at: String,
+    pub updated_at: String,
+    pub revision_before: String,
+    pub revision_after: String,
+    pub has_delivery: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ErrorBody>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeliveryPayload {
+    pub kind: String,
+    pub content: Value,
+    pub notice: String,
+    pub expires_at: String,
+    pub one_time: bool,
+}
+
+struct StoredPlan {
+    plan_id: String,
+    actor_id: String,
+    session_id: String,
+    action: Action,
+    resource_id: Option<String>,
+    idempotency_key: String,
+    expected_revision: String,
+    expected_digest: Option<String>,
+    payload_digest: String,
+    payload: Value,
+    expires_unix: i64,
+    confirmation_required: bool,
+    consumed: bool,
+}
+
+struct DeliverySlot {
+    actor_id: String,
+    session_id: String,
+    expires_unix: i64,
+    payload: DeliveryPayload,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct PersistedOperations {
+    operations: Vec<OperationRecord>,
+}
+
+/// Holds ephemeral plans, one-time delivery slots, and durable sanitized
+/// committed operation records with idempotency guarantees.
+pub struct OperationCoordinator {
+    root: PathBuf,
+    plans: BTreeMap<String, StoredPlan>,
+    deliveries: BTreeMap<String, DeliverySlot>,
+    operations: Vec<OperationRecord>,
+    by_idempotency: BTreeMap<String, String>,
+}
+
+pub struct CommitOutcome {
+    pub state: OperationState,
+    pub revision_after: String,
+    pub summary: Option<Value>,
+    pub error: Option<ErrorBody>,
+    pub delivery: Option<(String, Value, String)>,
+}
+
+impl OperationCoordinator {
+    pub fn open(root: &Path) -> Self {
+        let path = root.join(OPERATIONS_FILE);
+        let persisted = fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<PersistedOperations>(&bytes).ok())
+            .unwrap_or_default();
+        let mut by_idempotency = BTreeMap::new();
+        for op in &persisted.operations {
+            by_idempotency.insert(op.idempotency_key.clone(), op.operation_id.clone());
+        }
+        Self {
+            root: root.to_owned(),
+            plans: BTreeMap::new(),
+            deliveries: BTreeMap::new(),
+            operations: persisted.operations,
+            by_idempotency,
+        }
+    }
+
+    fn persist(&self) -> Result<(), ErrorBody> {
+        let data = serde_json::to_vec_pretty(&PersistedOperations {
+            operations: self.operations.clone(),
+        })
+        .map_err(|_| {
+            ErrorBody::new(ErrorCode::Unavailable, "failed to encode operation journal")
+        })?;
+        private::atomic(&self.root.join(OPERATIONS_FILE), &data, 0o600).map_err(|_| {
+            ErrorBody::new(ErrorCode::Unavailable, "failed to write operation journal")
+        })
+    }
+
+    fn prune(&mut self, now_unix: i64) {
+        self.plans
+            .retain(|_, p| !p.consumed && p.expires_unix > now_unix);
+        self.deliveries.retain(|_, d| d.expires_unix > now_unix);
+    }
+
+    pub fn create_plan(
+        &mut self,
+        params: &PlanParams,
+        current_revision: &str,
+        current_digest: Option<&str>,
+        impact: PlanImpact,
+        now_unix: i64,
+    ) -> Result<PlanResult, ErrorBody> {
+        params.validate()?;
+        self.prune(now_unix);
+        if let Some(req_rev) = &params.if_revision
+            && req_rev != current_revision
+        {
+            return Err(ErrorBody::new(
+                ErrorCode::RevisionConflict,
+                "instance state revision changed; refresh and plan again",
+            ));
+        }
+        if let (Some(req_dig), Some(cur_dig)) = (&params.if_digest, current_digest)
+            && req_dig != cur_dig
+        {
+            return Err(ErrorBody::new(
+                ErrorCode::RevisionConflict,
+                "resource digest changed; refresh and plan again",
+            ));
+        }
+        if self.plans.len() >= MAX_PENDING_PLANS
+            && let Some(oldest) = self
+                .plans
+                .iter()
+                .min_by_key(|(_, p)| p.expires_unix)
+                .map(|(k, _)| k.clone())
+        {
+            self.plans.remove(&oldest);
+        }
+        let plan_id = generate_id("pln");
+        let payload_digest = payload_digest(
+            params.action,
+            params.resource_id.as_deref(),
+            &params.payload,
+        );
+        let expires_unix = now_unix.saturating_add(DEFAULT_PLAN_TTL_SECS);
+        let expires_at = crate::local_admin::utc(expires_unix)
+            .ok_or_else(|| ErrorBody::new(ErrorCode::Unavailable, "clock out of range"))?;
+        let confirmation_required = true;
+        let expected_digest = params
+            .if_digest
+            .clone()
+            .or_else(|| current_digest.map(ToOwned::to_owned));
+        self.plans.insert(
+            plan_id.clone(),
+            StoredPlan {
+                plan_id: plan_id.clone(),
+                actor_id: params.actor_id.clone(),
+                session_id: params.session_id.clone(),
+                action: params.action,
+                resource_id: params.resource_id.clone(),
+                idempotency_key: params.idempotency_key.clone(),
+                expected_revision: current_revision.to_owned(),
+                expected_digest: expected_digest.clone(),
+                payload_digest: payload_digest.clone(),
+                payload: params.payload.clone(),
+                expires_unix,
+                confirmation_required,
+                consumed: false,
+            },
+        );
+        Ok(PlanResult {
+            plan_id,
+            action: params.action,
+            resource_id: params.resource_id.clone(),
+            expected_revision: current_revision.to_owned(),
+            expected_digest,
+            payload_digest,
+            expires_at,
+            confirmation_required,
+            high_risk: params.action.is_high_risk(),
+            impact,
+        })
+    }
+
+    /// Validates a commit request, handles durable idempotency replay, and
+    /// consumes the plan atomically before the caller applies the domain write.
+    pub fn prepare_commit(
+        &mut self,
+        params: &CommitParams,
+        current_revision: &str,
+        current_digest: Option<&str>,
+        now_unix: i64,
+    ) -> Result<CommitReady, ErrorBody> {
+        if !valid_id(&params.actor_id, 64)
+            || !valid_id(&params.session_id, 64)
+            || !valid_id(&params.plan_id, 64)
+            || !valid_id(&params.idempotency_key, 96)
+        {
+            return Err(ErrorBody::new(
+                ErrorCode::ValidationFailed,
+                "invalid commit identifiers",
+            ));
+        }
+        if let Some(existing_id) = self.by_idempotency.get(&params.idempotency_key)
+            && let Some(record) = self
+                .operations
+                .iter()
+                .find(|op| op.operation_id == *existing_id)
+        {
+            if record.actor_id != params.actor_id {
+                return Err(ErrorBody::new(
+                    ErrorCode::Forbidden,
+                    "idempotency key belongs to another actor",
+                ));
+            }
+            return Ok(CommitReady::Replay(record.clone()));
+        }
+        let Some(plan) = self.plans.get_mut(&params.plan_id) else {
+            if self
+                .operations
+                .iter()
+                .any(|op| op.plan_id == params.plan_id)
+            {
+                return Err(ErrorBody::new(
+                    ErrorCode::PlanConsumed,
+                    "operation plan was already consumed",
+                ));
+            }
+            return Err(ErrorBody::new(
+                ErrorCode::NotFound,
+                "unknown or evicted operation plan",
+            ));
+        };
+        if plan.consumed {
+            return Err(ErrorBody::new(
+                ErrorCode::PlanConsumed,
+                "operation plan was already consumed",
+            ));
+        }
+        if plan.expires_unix <= now_unix {
+            return Err(ErrorBody::new(
+                ErrorCode::PlanExpired,
+                "operation plan expired; create a new plan",
+            ));
+        }
+        if plan.actor_id != params.actor_id
+            || plan.session_id != params.session_id
+            || plan.idempotency_key != params.idempotency_key
+        {
+            return Err(ErrorBody::new(
+                ErrorCode::PlanMismatch,
+                "commit does not match plan actor, session, or idempotency key",
+            ));
+        }
+        if plan.confirmation_required && !params.confirm {
+            return Err(ErrorBody::new(
+                ErrorCode::ValidationFailed,
+                "explicit operator confirmation is required",
+            ));
+        }
+        if let Some(req_rev) = &params.expected_revision
+            && req_rev != &plan.expected_revision
+        {
+            return Err(ErrorBody::new(
+                ErrorCode::PlanMismatch,
+                "expected_revision does not match planned revision",
+            ));
+        }
+        if current_revision != plan.expected_revision {
+            return Err(ErrorBody::new(
+                ErrorCode::RevisionConflict,
+                "instance state changed after planning; refresh and create a new plan",
+            ));
+        }
+        if let (Some(exp_dig), Some(cur_dig)) = (&plan.expected_digest, current_digest)
+            && exp_dig != cur_dig
+        {
+            return Err(ErrorBody::new(
+                ErrorCode::RevisionConflict,
+                "resource digest changed after planning; refresh and create a new plan",
+            ));
+        }
+        if let (Some(req_dig), Some(exp_dig)) = (&params.expected_digest, &plan.expected_digest)
+            && req_dig != exp_dig
+        {
+            return Err(ErrorBody::new(
+                ErrorCode::PlanMismatch,
+                "expected_digest does not match planned digest",
+            ));
+        }
+        let check_digest = payload_digest(plan.action, plan.resource_id.as_deref(), &plan.payload);
+        if check_digest != plan.payload_digest {
+            return Err(ErrorBody::new(
+                ErrorCode::PlanMismatch,
+                "planned payload digest mismatch",
+            ));
+        }
+        plan.consumed = true;
+        Ok(CommitReady::Execute(CommitTicket {
+            operation_id: generate_id("op"),
+            plan_id: plan.plan_id.clone(),
+            actor_id: plan.actor_id.clone(),
+            session_id: plan.session_id.clone(),
+            idempotency_key: plan.idempotency_key.clone(),
+            action: plan.action,
+            resource_id: plan.resource_id.clone(),
+            revision_before: plan.expected_revision.clone(),
+            payload: plan.payload.clone(),
+        }))
+    }
+
+    pub fn record_outcome(
+        &mut self,
+        ticket: &CommitTicket,
+        outcome: CommitOutcome,
+        now_unix: i64,
+    ) -> Result<OperationRecord, ErrorBody> {
+        let now_str = crate::local_admin::utc(now_unix)
+            .ok_or_else(|| ErrorBody::new(ErrorCode::Unavailable, "clock out of range"))?;
+        let has_delivery = if let Some((kind, content, notice)) = outcome.delivery {
+            self.prune(now_unix);
+            if self.deliveries.len() >= MAX_DELIVERY_SLOTS
+                && let Some(oldest) = self
+                    .deliveries
+                    .iter()
+                    .min_by_key(|(_, d)| d.expires_unix)
+                    .map(|(k, _)| k.clone())
+            {
+                self.deliveries.remove(&oldest);
+            }
+            let expires_unix = now_unix.saturating_add(DEFAULT_DELIVERY_TTL_SECS);
+            let expires_at = crate::local_admin::utc(expires_unix)
+                .ok_or_else(|| ErrorBody::new(ErrorCode::Unavailable, "clock out of range"))?;
+            self.deliveries.insert(
+                ticket.operation_id.clone(),
+                DeliverySlot {
+                    actor_id: ticket.actor_id.clone(),
+                    session_id: ticket.session_id.clone(),
+                    expires_unix,
+                    payload: DeliveryPayload {
+                        kind,
+                        content,
+                        notice,
+                        expires_at,
+                        one_time: true,
+                    },
+                },
+            );
+            true
+        } else {
+            false
+        };
+        let record = OperationRecord {
+            operation_id: ticket.operation_id.clone(),
+            plan_id: ticket.plan_id.clone(),
+            idempotency_key: ticket.idempotency_key.clone(),
+            actor_id: ticket.actor_id.clone(),
+            action: ticket.action,
+            resource_id: ticket.resource_id.clone(),
+            state: outcome.state,
+            created_at: now_str.clone(),
+            updated_at: now_str,
+            revision_before: ticket.revision_before.clone(),
+            revision_after: outcome.revision_after,
+            has_delivery,
+            summary: outcome.summary,
+            error: outcome.error,
+        };
+        self.by_idempotency
+            .insert(record.idempotency_key.clone(), record.operation_id.clone());
+        self.operations.push(record.clone());
+        if self.operations.len() > MAX_OPERATIONS_HISTORY {
+            let overflow = self.operations.len() - MAX_OPERATIONS_HISTORY;
+            for dropped in self.operations.drain(0..overflow) {
+                self.by_idempotency.remove(&dropped.idempotency_key);
+            }
+        }
+        self.persist()?;
+        Ok(record)
+    }
+
+    pub fn consume_delivery(
+        &mut self,
+        params: &DeliveryParams,
+        now_unix: i64,
+    ) -> Result<DeliveryPayload, ErrorBody> {
+        if !valid_id(&params.actor_id, 64)
+            || !valid_id(&params.session_id, 64)
+            || !valid_id(&params.operation_id, 64)
+        {
+            return Err(ErrorBody::new(
+                ErrorCode::ValidationFailed,
+                "invalid delivery request identifiers",
+            ));
+        }
+        let Some(slot) = self.deliveries.get(&params.operation_id) else {
+            if self
+                .operations
+                .iter()
+                .any(|op| op.operation_id == params.operation_id && op.has_delivery)
+            {
+                return Err(ErrorBody::new(
+                    ErrorCode::PlanConsumed,
+                    "one-time delivery already consumed or expired; run an explicit operation to issue new material",
+                ));
+            }
+            return Err(ErrorBody::new(
+                ErrorCode::NotFound,
+                "no delivery available for this operation",
+            ));
+        };
+        if slot.actor_id != params.actor_id || slot.session_id != params.session_id {
+            return Err(ErrorBody::new(
+                ErrorCode::Forbidden,
+                "delivery is bound to the originating actor session",
+            ));
+        }
+        if slot.expires_unix <= now_unix {
+            self.deliveries.remove(&params.operation_id);
+            return Err(ErrorBody::new(
+                ErrorCode::PlanExpired,
+                "one-time delivery expired; run an explicit operation to issue new material",
+            ));
+        }
+        let slot = self
+            .deliveries
+            .remove(&params.operation_id)
+            .expect("slot verified present");
+        Ok(slot.payload)
+    }
+
+    pub fn get_operation(&self, id: &str) -> Option<&OperationRecord> {
+        self.operations
+            .iter()
+            .rev()
+            .find(|op| op.operation_id == id)
+    }
+
+    pub fn list_operations(&self) -> Vec<OperationRecord> {
+        let mut items = self.operations.clone();
+        items.reverse();
+        items
+    }
+}
+
+#[derive(Debug)]
+pub enum CommitReady {
+    Replay(OperationRecord),
+    Execute(CommitTicket),
+}
+
+#[derive(Debug)]
+pub struct CommitTicket {
+    pub operation_id: String,
+    pub plan_id: String,
+    pub actor_id: String,
+    pub session_id: String,
+    pub idempotency_key: String,
+    pub action: Action,
+    pub resource_id: Option<String>,
+    pub revision_before: String,
+    pub payload: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRequest {
+    request_id: String,
+    version: u16,
+    product: Product,
+    instance_id: String,
+    method: String,
+    #[serde(default = "empty_object")]
+    params: Value,
+}
+
+pub fn decode_request(bytes: &[u8]) -> Result<Request, ErrorBody> {
+    if bytes.len() > MAX_REQUEST_BYTES {
+        return Err(ErrorBody::new(
+            ErrorCode::TooLarge,
+            "v2 request exceeds 64 KiB limit",
+        ));
+    }
+    reject_duplicate_keys(bytes)?;
+    let raw: RawRequest = serde_json::from_slice(bytes)
+        .map_err(|_| ErrorBody::new(ErrorCode::InvalidRequest, "malformed v2 request frame"))?;
+    if raw.version != VERSION {
+        return Err(ErrorBody::new(
+            ErrorCode::NotSupported,
+            "requested local admin version is not supported",
+        ));
+    }
+    let method: Method = serde_json::from_value(Value::String(raw.method)).map_err(|_| {
+        ErrorBody::new(
+            ErrorCode::NotSupported,
+            "requested local admin v2 method is not supported",
+        )
+    })?;
+    let request = Request {
+        request_id: raw.request_id,
+        version: raw.version,
+        product: raw.product,
+        instance_id: raw.instance_id,
+        method,
+        params: raw.params,
+    };
+    request.validate()?;
+    Ok(request)
+}
+
+/// Reject duplicate object keys recursively so parsers cannot disagree on values.
+pub fn reject_duplicate_keys(bytes: &[u8]) -> Result<(), ErrorBody> {
+    struct UniqueCheck;
+
+    impl<'de> serde::de::DeserializeSeed<'de> for UniqueCheck {
+        type Value = ();
+        fn deserialize<D: serde::Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<Self::Value, D::Error> {
+            deserializer.deserialize_any(self)
+        }
+    }
+
+    impl<'de> serde::de::Visitor<'de> for UniqueCheck {
+        type Value = ();
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON value without duplicate object keys")
+        }
+
+        fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_str<E>(self, _: &str) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_unit<E>(self) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+            while seq.next_element_seed(UniqueCheck)?.is_some() {}
+            Ok(())
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            let mut seen = BTreeSet::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if !seen.insert(key) {
+                    return Err(serde::de::Error::custom("duplicate key"));
+                }
+                map.next_value_seed(UniqueCheck)?;
+            }
+            Ok(())
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    serde::de::DeserializeSeed::deserialize(UniqueCheck, &mut de)
+        .map_err(|_| ErrorBody::new(ErrorCode::InvalidRequest, "invalid JSON or duplicate key"))?;
+    de.end()
+        .map_err(|_| ErrorBody::new(ErrorCode::InvalidRequest, "trailing bytes in JSON frame"))
+}
+
+pub fn now_unix() -> i64 {
+    OffsetDateTime::now_utc().unix_timestamp()
+}
+
+pub fn now_utc() -> String {
+    crate::local_admin::utc(now_unix()).unwrap_or_else(|| "1970-01-01T00:00:00Z".into())
+}
+
+pub fn revision_hash(parts: &[&[u8]]) -> String {
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part);
+    }
+    let digest = hex::encode(hasher.finalize());
+    format!("rev:{}", &digest[..24])
+}
+
+pub fn payload_digest(action: Action, resource_id: Option<&str>, payload: &Value) -> String {
+    let canonical = canonical_json(payload);
+    let mut hasher = Sha256::new();
+    hasher.update(action.as_str().as_bytes());
+    hasher.update(b"\0");
+    if let Some(res) = resource_id {
+        hasher.update(res.as_bytes());
+    }
+    hasher.update(b"\0");
+    hasher.update(canonical.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn canonical_json(value: &Value) -> String {
+    match value {
+        Value::Object(map) => {
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by_key(|(k, _)| *k);
+            let mut out = String::from("{");
+            for (i, (k, v)) in entries.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(k).unwrap_or_default());
+                out.push(':');
+                out.push_str(&canonical_json(v));
+            }
+            out.push('}');
+            out
+        }
+        Value::Array(items) => {
+            let mut out = String::from("[");
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&canonical_json(item));
+            }
+            out.push(']');
+            out
+        }
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+pub fn generate_id(prefix: &str) -> String {
+    let mut random = [0u8; 16];
+    if let Ok(mut f) = fs::File::open("/dev/urandom")
+        && f.read_exact(&mut random).is_ok()
+    {
+        return format!("{prefix}_{}", hex::encode(random));
+    }
+    let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut hasher = Sha256::new();
+    hasher.update(now_unix().to_be_bytes());
+    hasher.update(std::process::id().to_be_bytes());
+    hasher.update(seq.to_be_bytes());
+    let hexed = hex::encode(hasher.finalize());
+    format!("{prefix}_{}", &hexed[..32])
+}
+
+pub fn valid_id(value: &str, max: usize) -> bool {
+    (1..=max).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+}
+
+pub fn is_uuid(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    bytes.iter().enumerate().all(|(i, b)| match i {
+        8 | 13 | 18 | 23 => *b == b'-',
+        _ => b.is_ascii_hexdigit(),
+    })
+}
+
+/// Strip file paths, bearer-looking strings, or multiline stack traces from
+/// error summaries before crossing the local admin boundary.
+pub fn sanitize_message(raw: &str) -> String {
+    let first_line = raw.lines().next().unwrap_or("operation failed").trim();
+    let mut cleaned = String::with_capacity(first_line.len().min(200));
+    for token in first_line.split_whitespace() {
+        if !cleaned.is_empty() {
+            cleaned.push(' ');
+        }
+        if token.starts_with('/')
+            || token.contains("/s/")
+            || token.starts_with("ftlnav-invite")
+            || token.len() >= 48 && token.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            cleaned.push_str("[redacted]");
+        } else {
+            cleaned.push_str(token);
+        }
+        if cleaned.len() >= 200 {
+            cleaned.truncate(200);
+            break;
+        }
+    }
+    if cleaned.is_empty() {
+        "operation failed".into()
+    } else {
+        cleaned
+    }
+}

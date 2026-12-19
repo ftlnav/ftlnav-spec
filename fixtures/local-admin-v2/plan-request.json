@@ -1,0 +1,17 @@
+{
+  "request_id": "req-plan-001",
+  "version": 2,
+  "product": "hub",
+  "instance_id": "00000000-0000-4000-8000-000000000001",
+  "method": "operations.plan",
+  "params": {
+    "actor_id": "operator-local",
+    "session_id": "sess-synthetic-01",
+    "action": "user.create",
+    "if_revision": "rev:0123456789abcdef01234567",
+    "idempotency_key": "idem-user-create-001",
+    "payload": {
+      "name": "alice"
+    }
+  }
+}

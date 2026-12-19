@@ -27,6 +27,7 @@ pub enum Operation {
 
 pub enum Frame<T> {
     Read(Request),
+    V2(crate::local_admin_v2::Request),
     Legacy(T),
 }
 
@@ -63,31 +64,61 @@ pub fn same_user(stream: &UnixStream) -> bool {
     stream.peer_cred().is_ok_and(|peer| peer.uid() == uid)
 }
 
+#[derive(Default)]
+struct RouteMeta {
+    has_operation: bool,
+    is_local_snapshot: bool,
+    has_method: bool,
+    has_version_or_product: bool,
+    version_value: Option<u64>,
+    invalid_version_type: bool,
+}
+
 // Read the envelope without constructing a map that silently overwrites keys.
 struct Route;
 
 impl<'de> serde::de::Visitor<'de> for Route {
-    type Value = bool;
+    type Value = RouteMeta;
 
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("a single local command object")
     }
 
-    fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<bool, M::Error> {
+    fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<RouteMeta, M::Error> {
         let mut keys = std::collections::BTreeSet::new();
-        let mut versioned = false;
+        let mut meta = RouteMeta::default();
         while let Some(key) = map.next_key::<String>()? {
-            if key == "operation" {
-                versioned |= map.next_value::<String>()? == "local_snapshot";
-            } else {
-                versioned |= matches!(key.as_str(), "version" | "product");
-                map.next_value::<serde::de::IgnoredAny>()?;
+            match key.as_str() {
+                "operation" => {
+                    meta.has_operation = true;
+                    meta.is_local_snapshot |= map.next_value::<String>()? == "local_snapshot";
+                }
+                "method" => {
+                    meta.has_method = true;
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                }
+                "version" => {
+                    meta.has_version_or_product = true;
+                    let value = map.next_value::<serde_json::Value>()?;
+                    if let Some(v) = value.as_u64() {
+                        meta.version_value = Some(v);
+                    } else {
+                        meta.invalid_version_type = true;
+                    }
+                }
+                "product" => {
+                    meta.has_version_or_product = true;
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                }
+                _ => {
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                }
             }
             if !keys.insert(key) {
                 return Err(serde::de::Error::custom("duplicate field"));
             }
         }
-        Ok(versioned)
+        Ok(meta)
     }
 }
 
@@ -96,7 +127,22 @@ pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<Frame<T>, &'static st
         return Err("too_large");
     }
     let mut input = serde_json::Deserializer::from_slice(bytes);
-    if serde::Deserializer::deserialize_map(&mut input, Route).map_err(|_| "invalid_request")? {
+    let meta =
+        serde::Deserializer::deserialize_map(&mut input, Route).map_err(|_| "invalid_request")?;
+    if meta.has_method {
+        if meta.has_operation || meta.invalid_version_type {
+            return Err("invalid_request");
+        }
+        if let Some(v) = meta.version_value
+            && v != u64::from(crate::local_admin_v2::VERSION)
+        {
+            return Err("not_supported");
+        }
+        let request =
+            crate::local_admin_v2::decode_request(bytes).map_err(|err| err.code.as_str())?;
+        return Ok(Frame::V2(request));
+    }
+    if meta.is_local_snapshot || meta.has_version_or_product {
         if bytes.len() > 4096 {
             return Err("too_large");
         }
