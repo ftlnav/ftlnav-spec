@@ -14,6 +14,7 @@ Federation v1 defines the shared first-flight wire contract.
 - [Synthetic fixtures workspace](fixtures/README.md)
 
 - [Federation v1 contract](docs/federation-v1.md)
+- [Native Client Pairing v1](api/native-pairing-v1.md) (frozen design, not implemented)
 
 ## License
 
