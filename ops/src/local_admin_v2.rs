@@ -828,26 +828,44 @@ pub struct CommitOutcome {
 impl OperationCoordinator {
     pub fn open(root: &Path) -> Self {
         let path = root.join(OPERATIONS_FILE);
-        let persisted = fs::read(&path)
+        let mut persisted = fs::read(&path)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<PersistedOperations>(&bytes).ok())
             .unwrap_or_default();
+        let mut recovered = false;
+        let recovered_at = now_utc();
+        for op in &mut persisted.operations {
+            if op.state == OperationState::Running {
+                op.state = OperationState::OutcomeUnknown;
+                op.updated_at = recovered_at.clone();
+                op.has_delivery = false;
+                op.error = Some(ErrorBody::new(
+                    ErrorCode::OutcomeUnknown,
+                    "service stopped before commit outcome was recorded; inspect live state before retrying",
+                ));
+                recovered = true;
+            }
+        }
         let mut by_idempotency = BTreeMap::new();
         for op in &persisted.operations {
             by_idempotency.insert(op.idempotency_key.clone(), op.operation_id.clone());
         }
-        Self {
+        let coord = Self {
             root: root.to_owned(),
             plans: BTreeMap::new(),
             deliveries: BTreeMap::new(),
             operations: persisted.operations,
             by_idempotency,
+        };
+        if recovered {
+            let _ = coord.persist_slice(&coord.operations);
         }
+        coord
     }
 
-    fn persist(&self) -> Result<(), ErrorBody> {
+    fn persist_slice(&self, operations: &[OperationRecord]) -> Result<(), ErrorBody> {
         let data = serde_json::to_vec_pretty(&PersistedOperations {
-            operations: self.operations.clone(),
+            operations: operations.to_vec(),
         })
         .map_err(|_| {
             ErrorBody::new(ErrorCode::Unavailable, "failed to encode operation journal")
@@ -855,6 +873,14 @@ impl OperationCoordinator {
         private::atomic(&self.root.join(OPERATIONS_FILE), &data, 0o600).map_err(|_| {
             ErrorBody::new(ErrorCode::Unavailable, "failed to write operation journal")
         })
+    }
+
+    fn rebuild_idempotency_index(&mut self) {
+        self.by_idempotency.clear();
+        for op in &self.operations {
+            self.by_idempotency
+                .insert(op.idempotency_key.clone(), op.operation_id.clone());
+        }
     }
 
     fn prune(&mut self, now_unix: i64) {
@@ -944,8 +970,9 @@ impl OperationCoordinator {
         })
     }
 
-    /// Validates a commit request, handles durable idempotency replay, and
-    /// consumes the plan atomically before the caller applies the domain write.
+    /// Validates a commit request, handles durable idempotency replay, persists
+    /// a write-ahead `running` intent before any domain mutation, and consumes
+    /// the plan atomically before the caller applies the domain write.
     pub fn prepare_commit(
         &mut self,
         params: &CommitParams,
@@ -975,9 +1002,15 @@ impl OperationCoordinator {
                     "idempotency key belongs to another actor",
                 ));
             }
+            if record.state == OperationState::Running {
+                return Err(ErrorBody::new(
+                    ErrorCode::RateLimited,
+                    "operation is currently running; inspect operations.get before retrying",
+                ));
+            }
             return Ok(CommitReady::Replay(record.clone()));
         }
-        let Some(plan) = self.plans.get_mut(&params.plan_id) else {
+        let Some(plan) = self.plans.get(&params.plan_id) else {
             if self
                 .operations
                 .iter()
@@ -1057,8 +1090,9 @@ impl OperationCoordinator {
                 "planned payload digest mismatch",
             ));
         }
-        plan.consumed = true;
-        Ok(CommitReady::Execute(CommitTicket {
+        let now_str = crate::local_admin::utc(now_unix)
+            .ok_or_else(|| ErrorBody::new(ErrorCode::Unavailable, "clock out of range"))?;
+        let ticket = CommitTicket {
             operation_id: generate_id("op"),
             plan_id: plan.plan_id.clone(),
             actor_id: plan.actor_id.clone(),
@@ -1068,7 +1102,43 @@ impl OperationCoordinator {
             resource_id: plan.resource_id.clone(),
             revision_before: plan.expected_revision.clone(),
             payload: plan.payload.clone(),
-        }))
+        };
+        let running_record = OperationRecord {
+            operation_id: ticket.operation_id.clone(),
+            plan_id: ticket.plan_id.clone(),
+            idempotency_key: ticket.idempotency_key.clone(),
+            actor_id: ticket.actor_id.clone(),
+            action: ticket.action,
+            resource_id: ticket.resource_id.clone(),
+            state: OperationState::Running,
+            created_at: now_str.clone(),
+            updated_at: now_str,
+            revision_before: ticket.revision_before.clone(),
+            revision_after: ticket.revision_before.clone(),
+            has_delivery: false,
+            summary: None,
+            error: None,
+        };
+        let mut next_ops = self.operations.clone();
+        next_ops.push(running_record);
+        if next_ops.len() > MAX_OPERATIONS_HISTORY {
+            let overflow = next_ops.len() - MAX_OPERATIONS_HISTORY;
+            next_ops.drain(0..overflow);
+        }
+        // Durably write intent BEFORE any domain mutation is allowed to run.
+        // If persistence fails here, nothing in memory or domain state has changed.
+        self.persist_slice(&next_ops).map_err(|_| {
+            ErrorBody::new(
+                ErrorCode::Unavailable,
+                "failed to persist commit intent before execution",
+            )
+        })?;
+        self.operations = next_ops;
+        self.rebuild_idempotency_index();
+        if let Some(stored) = self.plans.get_mut(&params.plan_id) {
+            stored.consumed = true;
+        }
+        Ok(CommitReady::Execute(ticket))
     }
 
     pub fn record_outcome(
@@ -1079,7 +1149,76 @@ impl OperationCoordinator {
     ) -> Result<OperationRecord, ErrorBody> {
         let now_str = crate::local_admin::utc(now_unix)
             .ok_or_else(|| ErrorBody::new(ErrorCode::Unavailable, "clock out of range"))?;
-        let has_delivery = if let Some((kind, content, notice)) = outcome.delivery {
+        let has_delivery = outcome.delivery.is_some();
+        let created_at = self
+            .operations
+            .iter()
+            .rev()
+            .find(|op| op.operation_id == ticket.operation_id)
+            .map(|op| op.created_at.clone())
+            .unwrap_or_else(|| now_str.clone());
+        let record = OperationRecord {
+            operation_id: ticket.operation_id.clone(),
+            plan_id: ticket.plan_id.clone(),
+            idempotency_key: ticket.idempotency_key.clone(),
+            actor_id: ticket.actor_id.clone(),
+            action: ticket.action,
+            resource_id: ticket.resource_id.clone(),
+            state: outcome.state,
+            created_at,
+            updated_at: now_str.clone(),
+            revision_before: ticket.revision_before.clone(),
+            revision_after: outcome.revision_after.clone(),
+            has_delivery,
+            summary: outcome.summary,
+            error: outcome.error,
+        };
+        let mut next_ops = self.operations.clone();
+        if let Some(existing) = next_ops
+            .iter_mut()
+            .rev()
+            .find(|op| op.operation_id == ticket.operation_id)
+        {
+            *existing = record.clone();
+        } else {
+            next_ops.push(record.clone());
+            if next_ops.len() > MAX_OPERATIONS_HISTORY {
+                let overflow = next_ops.len() - MAX_OPERATIONS_HISTORY;
+                next_ops.drain(0..overflow);
+            }
+        }
+        if self.persist_slice(&next_ops).is_err() {
+            let unknown_err = ErrorBody::new(
+                ErrorCode::OutcomeUnknown,
+                "commit executed but outcome journal failed to persist; inspect live state before retrying",
+            );
+            if let Some(existing) = self
+                .operations
+                .iter_mut()
+                .rev()
+                .find(|op| op.operation_id == ticket.operation_id)
+            {
+                existing.state = OperationState::OutcomeUnknown;
+                existing.updated_at = now_str;
+                existing.revision_after = outcome.revision_after;
+                existing.has_delivery = false;
+                existing.summary = None;
+                existing.error = Some(unknown_err.clone());
+            } else {
+                let mut fallback = record;
+                fallback.state = OperationState::OutcomeUnknown;
+                fallback.has_delivery = false;
+                fallback.summary = None;
+                fallback.error = Some(unknown_err.clone());
+                self.operations.push(fallback);
+            }
+            self.rebuild_idempotency_index();
+            self.deliveries.remove(&ticket.operation_id);
+            return Err(unknown_err);
+        }
+        self.operations = next_ops;
+        self.rebuild_idempotency_index();
+        if let Some((kind, content, notice)) = outcome.delivery {
             self.prune(now_unix);
             if self.deliveries.len() >= MAX_DELIVERY_SLOTS
                 && let Some(oldest) = self
@@ -1108,36 +1247,7 @@ impl OperationCoordinator {
                     },
                 },
             );
-            true
-        } else {
-            false
-        };
-        let record = OperationRecord {
-            operation_id: ticket.operation_id.clone(),
-            plan_id: ticket.plan_id.clone(),
-            idempotency_key: ticket.idempotency_key.clone(),
-            actor_id: ticket.actor_id.clone(),
-            action: ticket.action,
-            resource_id: ticket.resource_id.clone(),
-            state: outcome.state,
-            created_at: now_str.clone(),
-            updated_at: now_str,
-            revision_before: ticket.revision_before.clone(),
-            revision_after: outcome.revision_after,
-            has_delivery,
-            summary: outcome.summary,
-            error: outcome.error,
-        };
-        self.by_idempotency
-            .insert(record.idempotency_key.clone(), record.operation_id.clone());
-        self.operations.push(record.clone());
-        if self.operations.len() > MAX_OPERATIONS_HISTORY {
-            let overflow = self.operations.len() - MAX_OPERATIONS_HISTORY;
-            for dropped in self.operations.drain(0..overflow) {
-                self.by_idempotency.remove(&dropped.idempotency_key);
-            }
         }
-        self.persist()?;
         Ok(record)
     }
 
