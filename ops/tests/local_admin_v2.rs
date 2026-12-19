@@ -300,3 +300,217 @@ fn request_checks_instance_binding() {
         ErrorCode::WrongInstance
     );
 }
+
+#[test]
+fn mid_commit_crash_recovers_as_outcome_unknown_without_reexecution() {
+    let dir = tempdir().unwrap();
+    let rev1 = "rev:aaaaaaaaaaaaaaaaaaaaaaaa";
+    let now = 1_760_000_100;
+
+    let plan_params = PlanParams {
+        actor_id: "op-crash".into(),
+        session_id: "sess-crash".into(),
+        action: Action::SubscriptionOnboard,
+        resource_id: None,
+        if_revision: Some(rev1.into()),
+        if_digest: None,
+        idempotency_key: "idem-mid-crash-1".into(),
+        payload: json!({"user_name": "alice", "device_name": "phone"}),
+    };
+    let impact = PlanImpact {
+        summary: "Onboard alice".into(),
+        affected_objects: vec!["user:alice".into()],
+        affects_connections: false,
+        requires_restart: false,
+        diff: json!({"user_name": "alice"}),
+        warnings: vec![],
+    };
+
+    let (plan_id, op_id, commit) = {
+        let mut coord = OperationCoordinator::open(dir.path());
+        let plan = coord
+            .create_plan(&plan_params, rev1, None, impact, now)
+            .unwrap();
+        let commit = CommitParams {
+            actor_id: "op-crash".into(),
+            session_id: "sess-crash".into(),
+            plan_id: plan.plan_id.clone(),
+            idempotency_key: "idem-mid-crash-1".into(),
+            expected_revision: Some(rev1.into()),
+            expected_digest: None,
+            confirm: true,
+        };
+        let CommitReady::Execute(ticket) = coord.prepare_commit(&commit, rev1, None, now).unwrap()
+        else {
+            panic!("expected execute ticket");
+        };
+
+        // Write-ahead intent must ALREADY be persisted on disk as `running` BEFORE business execution.
+        let disk_before_outcome =
+            std::fs::read_to_string(dir.path().join("v2-operations.json")).unwrap();
+        assert!(disk_before_outcome.contains(&ticket.operation_id));
+        assert!(disk_before_outcome.contains("\"state\": \"running\""));
+
+        // Concurrent/duplicate retry while still `running` must NOT produce a second Execute.
+        assert_eq!(
+            coord
+                .prepare_commit(&commit, rev1, None, now + 1)
+                .unwrap_err()
+                .code,
+            ErrorCode::RateLimited
+        );
+        let mut diff_key = commit.clone();
+        diff_key.idempotency_key = "idem-mid-crash-other".into();
+        assert_eq!(
+            coord
+                .prepare_commit(&diff_key, rev1, None, now + 1)
+                .unwrap_err()
+                .code,
+            ErrorCode::PlanConsumed
+        );
+
+        // Simulate business write succeeding followed by immediate process crash before `record_outcome`.
+        (plan.plan_id, ticket.operation_id, commit)
+    };
+
+    // Restart: coordinator must recover `running` -> `outcome_unknown` and persist it immediately.
+    let mut reopened = OperationCoordinator::open(dir.path());
+    let recovered = reopened.get_operation(&op_id).expect("recovered operation");
+    assert_eq!(recovered.state, OperationState::OutcomeUnknown);
+    assert_eq!(
+        recovered.error.as_ref().map(|e| e.code),
+        Some(ErrorCode::OutcomeUnknown)
+    );
+    assert!(!recovered.has_delivery);
+    let disk_after_recovery =
+        std::fs::read_to_string(dir.path().join("v2-operations.json")).unwrap();
+    assert!(disk_after_recovery.contains("\"state\": \"outcome_unknown\""));
+
+    // Post-crash retry with same idempotency_key replays `outcome_unknown` (never executes twice!).
+    let CommitReady::Replay(replayed) = reopened
+        .prepare_commit(&commit, "rev:bbbbbbbbbbbbbbbbbbbbbbbb", None, now + 5)
+        .unwrap()
+    else {
+        panic!("expected replay of outcome_unknown");
+    };
+    assert_eq!(replayed.operation_id, op_id);
+    assert_eq!(replayed.state, OperationState::OutcomeUnknown);
+
+    // Post-crash retry with same plan_id and a new key is rejected as plan_consumed.
+    let mut retry_new_key = commit.clone();
+    retry_new_key.plan_id = plan_id;
+    retry_new_key.idempotency_key = "idem-mid-crash-retry-2".into();
+    assert_eq!(
+        reopened
+            .prepare_commit(&retry_new_key, rev1, None, now + 6)
+            .unwrap_err()
+            .code,
+        ErrorCode::PlanConsumed
+    );
+}
+
+#[test]
+fn fault_injected_persist_failures_guard_before_and_after_execution() {
+    let dir = tempdir().unwrap();
+    let rev1 = "rev:cccccccccccccccccccccccc";
+    let rev2 = "rev:dddddddddddddddddddddddd";
+    let now = 1_760_000_200;
+    let journal_path = dir.path().join("v2-operations.json");
+
+    let mut coord = OperationCoordinator::open(dir.path());
+    let plan_params = PlanParams {
+        actor_id: "op-fault".into(),
+        session_id: "sess-fault".into(),
+        action: Action::UserCreate,
+        resource_id: None,
+        if_revision: Some(rev1.into()),
+        if_digest: None,
+        idempotency_key: "idem-fault-1".into(),
+        payload: json!({"name": "fault-user"}),
+    };
+    let impact = PlanImpact {
+        summary: "Create user".into(),
+        affected_objects: vec!["user:fault-user".into()],
+        affects_connections: false,
+        requires_restart: false,
+        diff: json!({"name": "fault-user"}),
+        warnings: vec![],
+    };
+    let plan = coord
+        .create_plan(&plan_params, rev1, None, impact, now)
+        .unwrap();
+    let commit = CommitParams {
+        actor_id: "op-fault".into(),
+        session_id: "sess-fault".into(),
+        plan_id: plan.plan_id.clone(),
+        idempotency_key: "idem-fault-1".into(),
+        expected_revision: Some(rev1.into()),
+        expected_digest: None,
+        confirm: true,
+    };
+
+    // Part A: Inject persist failure BEFORE execution (directory blocks atomic rename even as root).
+    std::fs::create_dir(&journal_path).unwrap();
+    assert_eq!(
+        coord
+            .prepare_commit(&commit, rev1, None, now)
+            .unwrap_err()
+            .code,
+        ErrorCode::Unavailable
+    );
+    // Plan was NOT consumed and no operation record was leaked in memory.
+    assert!(coord.list_operations().is_empty());
+    std::fs::remove_dir(&journal_path).unwrap();
+
+    // Now prepare_commit succeeds and persists `running` intent durably.
+    let CommitReady::Execute(ticket) = coord.prepare_commit(&commit, rev1, None, now + 1).unwrap()
+    else {
+        panic!("expected execute after fault cleared");
+    };
+    let persisted_running = std::fs::read(&journal_path).unwrap();
+
+    // Part B: Business write executes; inject journal persist failure during `record_outcome`.
+    std::fs::remove_file(&journal_path).unwrap();
+    std::fs::create_dir(&journal_path).unwrap();
+    let err = coord
+        .record_outcome(
+            &ticket,
+            CommitOutcome {
+                state: OperationState::Succeeded,
+                revision_after: rev2.into(),
+                summary: Some(json!({"user_id": "u-1"})),
+                error: None,
+                delivery: Some((
+                    "subscription_url".into(),
+                    json!({"url": "https://example.test/s/never-dangling"}),
+                    "notice".into(),
+                )),
+            },
+            now + 2,
+        )
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::OutcomeUnknown);
+
+    // In-process retry with same idempotency_key replays `outcome_unknown` (never executes twice!).
+    let CommitReady::Replay(in_proc_replay) =
+        coord.prepare_commit(&commit, rev2, None, now + 3).unwrap()
+    else {
+        panic!("expected replay after outcome persist failure");
+    };
+    assert_eq!(in_proc_replay.operation_id, ticket.operation_id);
+    assert_eq!(in_proc_replay.state, OperationState::OutcomeUnknown);
+    assert!(!in_proc_replay.has_delivery);
+
+    // Restore the on-disk `running` journal left prior to the failed rename, then restart.
+    std::fs::remove_dir(&journal_path).unwrap();
+    std::fs::write(&journal_path, persisted_running).unwrap();
+    let mut reopened = OperationCoordinator::open(dir.path());
+    let CommitReady::Replay(after_restart) = reopened
+        .prepare_commit(&commit, rev2, None, now + 4)
+        .unwrap()
+    else {
+        panic!("expected replay after restart");
+    };
+    assert_eq!(after_restart.operation_id, ticket.operation_id);
+    assert_eq!(after_restart.state, OperationState::OutcomeUnknown);
+}
