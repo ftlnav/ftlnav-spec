@@ -1,0 +1,591 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Native Client Pairing v1 (design only)",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/invitation"
+    },
+    {
+      "$ref": "#/$defs/begin"
+    },
+    {
+      "$ref": "#/$defs/challenge"
+    },
+    {
+      "$ref": "#/$defs/finish"
+    },
+    {
+      "$ref": "#/$defs/paired"
+    },
+    {
+      "$ref": "#/$defs/session_request"
+    },
+    {
+      "$ref": "#/$defs/session"
+    },
+    {
+      "$ref": "#/$defs/read_config"
+    },
+    {
+      "$ref": "#/$defs/revision"
+    },
+    {
+      "$ref": "#/$defs/report"
+    },
+    {
+      "$ref": "#/$defs/error"
+    }
+  ],
+  "$defs": {
+    "uuid": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}(?![\\s\\S])"
+    },
+    "hex32": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}(?![\\s\\S])"
+    },
+    "signature": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{128}(?![\\s\\S])"
+    },
+    "hub": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "origin"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "origin": {
+          "maxLength": 267,
+          "type": "string",
+          "pattern": "^https://(?=[a-z0-9.-]{1,253}(?::|(?![\\s\\S])))(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,63}(?::(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(?![\\s\\S])",
+          "description": "Canonical HTTPS DNS origin. Omit default 443. Other ports are decimal 1 to 65535 without leading zeros.",
+          "not": {
+            "pattern": ":443(?![\\s\\S])"
+          }
+        }
+      }
+    },
+    "scope": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64,
+      "uniqueItems": true,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "pair_id",
+          "grant_id",
+          "endpoint_id"
+        ],
+        "properties": {
+          "pair_id": {
+            "$ref": "#/$defs/uuid"
+          },
+          "grant_id": {
+            "$ref": "#/$defs/uuid"
+          },
+          "endpoint_id": {
+            "$ref": "#/$defs/uuid"
+          }
+        }
+      }
+    },
+    "device": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "hub",
+        "account_id",
+        "device_id"
+      ],
+      "properties": {
+        "hub": {
+          "$ref": "#/$defs/hub"
+        },
+        "account_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "device_id": {
+          "$ref": "#/$defs/uuid"
+        }
+      }
+    },
+    "binding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "hub",
+        "account_id",
+        "invitation_id",
+        "request_id",
+        "device_key",
+        "scope"
+      ],
+      "properties": {
+        "hub": {
+          "$ref": "#/$defs/hub"
+        },
+        "account_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "invitation_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "request_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "device_key": {
+          "$ref": "#/$defs/hex32"
+        },
+        "scope": {
+          "$ref": "#/$defs/scope"
+        }
+      }
+    },
+    "invitation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "type",
+        "hub",
+        "account_id",
+        "invitation_id",
+        "scope_sha256",
+        "issued_at",
+        "expires_at",
+        "secret",
+        "signature"
+      ],
+      "properties": {
+        "version": {
+          "const": 1
+        },
+        "type": {
+          "const": "invitation"
+        },
+        "hub": {
+          "$ref": "#/$defs/hub"
+        },
+        "account_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "invitation_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "scope_sha256": {
+          "$ref": "#/$defs/hex32"
+        },
+        "issued_at": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "expires_at": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "secret": {
+          "$ref": "#/$defs/hex32"
+        },
+        "signature": {
+          "$ref": "#/$defs/signature"
+        }
+      }
+    },
+    "begin": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "type",
+        "invitation",
+        "request_id",
+        "device_key",
+        "signature"
+      ],
+      "properties": {
+        "version": {
+          "const": 1
+        },
+        "type": {
+          "const": "begin"
+        },
+        "invitation": {
+          "$ref": "#/$defs/invitation"
+        },
+        "request_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "device_key": {
+          "$ref": "#/$defs/hex32"
+        },
+        "signature": {
+          "$ref": "#/$defs/signature"
+        }
+      }
+    },
+    "challenge": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "type",
+        "binding",
+        "nonce",
+        "expires_at",
+        "comparison_code",
+        "signature"
+      ],
+      "properties": {
+        "version": {
+          "const": 1
+        },
+        "type": {
+          "const": "challenge"
+        },
+        "binding": {
+          "$ref": "#/$defs/binding"
+        },
+        "nonce": {
+          "$ref": "#/$defs/hex32"
+        },
+        "expires_at": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "comparison_code": {
+          "type": "string",
+          "pattern": "^[0-9]{6}(?![\\s\\S])"
+        },
+        "signature": {
+          "$ref": "#/$defs/signature"
+        }
+      }
+    },
+    "finish": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "type",
+        "challenge",
+        "signature"
+      ],
+      "properties": {
+        "version": {
+          "const": 1
+        },
+        "type": {
+          "const": "finish"
+        },
+        "challenge": {
+          "$ref": "#/$defs/challenge"
+        },
+        "signature": {
+          "$ref": "#/$defs/signature"
+        }
+      }
+    },
+    "paired": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "type",
+        "device",
+        "request_id",
+        "signature"
+      ],
+      "properties": {
+        "version": {
+          "const": 1
+        },
+        "type": {
+          "const": "paired"
+        },
+        "device": {
+          "$ref": "#/$defs/device"
+        },
+        "request_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "signature": {
+          "$ref": "#/$defs/signature"
+        }
+      }
+    },
+    "session_request": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "type",
+        "device",
+        "nonce",
+        "expires_at",
+        "signature"
+      ],
+      "properties": {
+        "version": {
+          "const": 1
+        },
+        "type": {
+          "const": "session_request"
+        },
+        "device": {
+          "$ref": "#/$defs/device"
+        },
+        "nonce": {
+          "$ref": "#/$defs/hex32"
+        },
+        "expires_at": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "signature": {
+          "$ref": "#/$defs/signature"
+        }
+      }
+    },
+    "session": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "type",
+        "device",
+        "nonce",
+        "session_id",
+        "scope",
+        "expires_at",
+        "reapprove_at",
+        "signature"
+      ],
+      "properties": {
+        "version": {
+          "const": 1
+        },
+        "type": {
+          "const": "session"
+        },
+        "device": {
+          "$ref": "#/$defs/device"
+        },
+        "nonce": {
+          "$ref": "#/$defs/hex32"
+        },
+        "session_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "scope": {
+          "$ref": "#/$defs/scope"
+        },
+        "expires_at": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "reapprove_at": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "signature": {
+          "$ref": "#/$defs/signature"
+        }
+      }
+    },
+    "read_config": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "type",
+        "device",
+        "session_id",
+        "nonce",
+        "expires_at",
+        "known_revision",
+        "signature"
+      ],
+      "properties": {
+        "version": {
+          "const": 1
+        },
+        "type": {
+          "const": "read_config"
+        },
+        "device": {
+          "$ref": "#/$defs/device"
+        },
+        "session_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "nonce": {
+          "$ref": "#/$defs/hex32"
+        },
+        "expires_at": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "known_revision": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "signature": {
+          "$ref": "#/$defs/signature"
+        }
+      }
+    },
+    "revision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "type",
+        "device",
+        "session_id",
+        "nonce",
+        "revision",
+        "scope_sha256",
+        "content_sha256",
+        "valid_until",
+        "signature"
+      ],
+      "properties": {
+        "version": {
+          "const": 1
+        },
+        "type": {
+          "const": "revision"
+        },
+        "device": {
+          "$ref": "#/$defs/device"
+        },
+        "session_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "nonce": {
+          "$ref": "#/$defs/hex32"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "scope_sha256": {
+          "$ref": "#/$defs/hex32"
+        },
+        "content_sha256": {
+          "$ref": "#/$defs/hex32"
+        },
+        "valid_until": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "signature": {
+          "$ref": "#/$defs/signature"
+        }
+      }
+    },
+    "report": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "type",
+        "device",
+        "session_id",
+        "nonce",
+        "expires_at",
+        "revision",
+        "outcome",
+        "signature"
+      ],
+      "properties": {
+        "version": {
+          "const": 1
+        },
+        "type": {
+          "const": "report"
+        },
+        "device": {
+          "$ref": "#/$defs/device"
+        },
+        "session_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "nonce": {
+          "$ref": "#/$defs/hex32"
+        },
+        "expires_at": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "outcome": {
+          "enum": [
+            "applied",
+            "failed"
+          ]
+        },
+        "signature": {
+          "$ref": "#/$defs/signature"
+        }
+      }
+    },
+    "error": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "type",
+        "code"
+      ],
+      "properties": {
+        "version": {
+          "const": 1
+        },
+        "type": {
+          "const": "error"
+        },
+        "code": {
+          "enum": [
+            "invalid_request",
+            "unsupported_version",
+            "untrusted_hub",
+            "invalid_proof",
+            "forbidden",
+            "expired",
+            "cancelled",
+            "conflict",
+            "approval_required",
+            "replay",
+            "revoked",
+            "stale_revision",
+            "unavailable"
+          ]
+        }
+      }
+    }
+  }
+}
