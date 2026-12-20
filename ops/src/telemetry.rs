@@ -83,6 +83,7 @@ impl TelemetryQuality {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TelemetryResolution {
+    #[serde(rename = "raw_5s", alias = "raw5s")]
     Raw5s,
     Minute,
     Hour,
