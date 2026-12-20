@@ -12,6 +12,7 @@ pub const BEGIN_PATH: &str = "/v1/pair/begin";
 pub const CONFIRM_PATH: &str = "/v1/pair/{pair_id}/confirm";
 pub const PAIR_PATH: &str = "/v1/pair/{pair_id}";
 pub const SYNC_PATH: &str = "/v1/pair/{pair_id}/sync";
+pub const TELEMETRY_PATH: &str = "/v1/pair/{pair_id}/telemetry";
 pub const SUBSCRIPTION_PATH: &str = "/s/{subscription_token}";
 pub const RULE_SET_PATH: &str = "/s/{subscription_token}/rules/{set}";
 
