@@ -370,7 +370,7 @@ fn mid_commit_crash_recovers_as_outcome_unknown_without_reexecution() {
         );
 
         // Simulate business write succeeding followed by immediate process crash before `record_outcome`.
-        (plan.plan_id, ticket.operation_id, commit)
+        (plan.plan_id, ticket.operation_id.clone(), commit)
     };
 
     // Restart: coordinator must recover `running` -> `outcome_unknown` and persist it immediately.
@@ -676,4 +676,243 @@ fn corrupt_unreadable_missing_incompatible_and_recovery_persist_failure_fail_clo
         assert_eq!(ops[0].state, OperationState::OutcomeUnknown);
         std::fs::set_permissions(dir_ro.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     }
+}
+
+#[test]
+fn delivery_v1_ephemeral_binding_replay_and_secret_hygiene() {
+    use ftlnav_ops::local_admin_v2::{DeliveryBinding, DeliveryCapabilities, ErrorBody};
+
+    // Legacy capabilities without `delivery` deserialize cleanly to None.
+    let legacy_cap: ResponseEnvelope = serde_json::from_str(include_str!(
+        "../../fixtures/local-admin-v2/capabilities-response.json"
+    ))
+    .unwrap();
+    let parsed_legacy: CapabilitiesResult =
+        serde_json::from_value(legacy_cap.result.unwrap()).unwrap();
+    assert!(parsed_legacy.delivery.is_none());
+
+    // Delivery capabilities round-trip cleanly.
+    let mut with_delivery = parsed_legacy.clone();
+    with_delivery.delivery = Some(DeliveryCapabilities {
+        api_version: 1,
+        default_mode: "managed".into(),
+        supported_modes: vec!["digest_only".into(), "managed".into()],
+        vault_status: "ready".into(),
+        vault_error: None,
+        supports_reveal: true,
+        supports_import: true,
+        supports_mode_change: true,
+        supports_managed_export: true,
+    });
+    let encoded = serde_json::to_value(&with_delivery).unwrap();
+    let decoded: CapabilitiesResult = serde_json::from_value(encoded).unwrap();
+    assert_eq!(decoded.delivery, with_delivery.delivery);
+
+    // New methods and actions decode strictly; mode change is high-risk.
+    assert!(Action::SubscriptionDeliveryMode.is_high_risk());
+    assert!(Action::hub_supported().contains(&Action::SubscriptionDeliveryImport));
+    assert!(Action::hub_supported().contains(&Action::SubscriptionDeliveryMode));
+    let reveal_frame = json!({
+        "request_id": "req-dlv-1",
+        "version": 2,
+        "product": "hub",
+        "instance_id": "00000000-0000-4000-8000-000000000001",
+        "method": "subscription.delivery.reveal",
+        "params": {
+            "actor_id": "op-1",
+            "session_id": "sess-1",
+            "subscription_id": "00000000-0000-4000-8000-000000000099",
+            "confirm": true
+        }
+    });
+    assert_eq!(
+        decode_request(&serde_json::to_vec(&reveal_frame).unwrap())
+            .unwrap()
+            .method,
+        Method::SubscriptionDeliveryReveal
+    );
+
+    // Ephemeral delivery slots enforce binding, TTL<=60s, live drift rejection, and PlanConsumed replay.
+    let dir = tempdir().unwrap();
+    let mut coord = OperationCoordinator::open(dir.path());
+    let now = 1_760_000_000;
+    let binding = DeliveryBinding {
+        instance_id: "00000000-0000-4000-8000-000000000001".into(),
+        subscription_id: "00000000-0000-4000-8000-000000000099".into(),
+        url_generation: 2,
+        digest_hex: "aa".repeat(32),
+    };
+    let ticket = coord
+        .register_ephemeral_delivery(
+            "op-1",
+            "sess-1",
+            "subscription_delivery".into(),
+            json!({"url": "https://hub.example.test/s/canary_secret_0001"}),
+            "Managed delivery".into(),
+            Some(binding.clone()),
+            300, // clamped to <= 60s
+            now,
+        )
+        .unwrap();
+    assert!(ticket.delivery_id.starts_with("dlv_"));
+
+    // Wrong session gets Forbidden without consuming slot.
+    let wrong_sess = DeliveryParams {
+        actor_id: "op-1".into(),
+        session_id: "sess-evil".into(),
+        operation_id: ticket.delivery_id.clone(),
+    };
+    assert_eq!(
+        coord
+            .consume_delivery_checked(&wrong_sess, now + 5, |_| Ok(()))
+            .unwrap_err()
+            .code,
+        ErrorCode::Forbidden
+    );
+
+    // Valid consume succeeds and verifies binding.
+    let ok_params = DeliveryParams {
+        actor_id: "op-1".into(),
+        session_id: "sess-1".into(),
+        operation_id: ticket.delivery_id.clone(),
+    };
+    let payload = coord
+        .consume_delivery_checked(&ok_params, now + 5, |b| {
+            assert_eq!(b, Some(&binding));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(payload.kind, "subscription_delivery");
+
+    // Replay of consumed ephemeral dlv_ returns PlanConsumed (not NotFound).
+    assert_eq!(
+        coord
+            .consume_delivery_checked(&ok_params, now + 6, |_| Ok(()))
+            .unwrap_err()
+            .code,
+        ErrorCode::PlanConsumed
+    );
+
+    // Live-state drift (e.g. rotation/revoke before consume) deletes slot atomically.
+    let ticket2 = coord
+        .register_ephemeral_delivery(
+            "op-1",
+            "sess-1",
+            "subscription_delivery".into(),
+            json!({"url": "https://hub.example.test/s/canary_secret_0002"}),
+            "Managed delivery".into(),
+            Some(binding.clone()),
+            60,
+            now,
+        )
+        .unwrap();
+    let drift_params = DeliveryParams {
+        actor_id: "op-1".into(),
+        session_id: "sess-1".into(),
+        operation_id: ticket2.delivery_id.clone(),
+    };
+    assert_eq!(
+        coord
+            .consume_delivery_checked(&drift_params, now + 1, |_| {
+                Err(ErrorBody::new(
+                    ErrorCode::RevisionConflict,
+                    "url generation changed",
+                ))
+            })
+            .unwrap_err()
+            .code,
+        ErrorCode::RevisionConflict
+    );
+    assert_eq!(
+        coord
+            .consume_delivery_checked(&drift_params, now + 2, |_| Ok(()))
+            .unwrap_err()
+            .code,
+        ErrorCode::PlanConsumed
+    );
+
+    // TTL clamped to 60s -> expired at now + 61.
+    let ticket3 = coord
+        .register_ephemeral_delivery(
+            "op-1",
+            "sess-1",
+            "subscription_delivery".into(),
+            json!({"url": "https://hub.example.test/s/canary_secret_0003"}),
+            "Managed delivery".into(),
+            Some(binding),
+            999,
+            now,
+        )
+        .unwrap();
+    assert_eq!(
+        coord
+            .consume_delivery_checked(
+                &DeliveryParams {
+                    actor_id: "op-1".into(),
+                    session_id: "sess-1".into(),
+                    operation_id: ticket3.delivery_id,
+                },
+                now + 61,
+                |_| Ok(()),
+            )
+            .unwrap_err()
+            .code,
+        ErrorCode::PlanExpired
+    );
+
+    // CommitTicket Debug never dumps secret payload, and sanitize_message strips punctuation/URIs/base64/hex.
+    let plan = coord
+        .create_plan(
+            &PlanParams {
+                actor_id: "op-1".into(),
+                session_id: "sess-1".into(),
+                action: Action::SubscriptionDeliveryImport,
+                resource_id: Some("00000000-0000-4000-8000-000000000099".into()),
+                if_revision: Some("rev:1111".into()),
+                if_digest: None,
+                idempotency_key: "idem-imp-1".into(),
+                payload: json!({"url": "https://hub.example.test/s/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}),
+            },
+            "rev:1111",
+            None,
+            PlanImpact {
+                summary: "Import holder URL".into(),
+                affected_objects: vec!["subscription:00000000-0000-4000-8000-000000000099".into()],
+                affects_connections: false,
+                requires_restart: false,
+                diff: json!({"rotates_url": false}),
+                warnings: vec![],
+            },
+            now,
+        )
+        .unwrap();
+    let CommitReady::Execute(commit_ticket) = coord
+        .prepare_commit(
+            &CommitParams {
+                actor_id: "op-1".into(),
+                session_id: "sess-1".into(),
+                plan_id: plan.plan_id,
+                idempotency_key: "idem-imp-1".into(),
+                expected_revision: Some("rev:1111".into()),
+                expected_digest: None,
+                confirm: true,
+            },
+            "rev:1111",
+            None,
+            now + 1,
+        )
+        .unwrap()
+    else {
+        panic!("expected execute");
+    };
+    let dbg = format!("{commit_ticket:?}");
+    assert!(dbg.contains("[redacted]"));
+    assert!(!dbg.contains("0123456789abcdef0123456789abcdef"));
+
+    let redacted = sanitize_message(
+        "bad value \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\", key=(QWxhZGRpbjpvcGVuIHNlc2FtZTEyMzQ1Njc4OTAxMjM0NTY3ODkw), url='https://other.test/path'",
+    );
+    assert!(!redacted.contains("0123456789abcdef"));
+    assert!(!redacted.contains("QWxhZGRp"));
+    assert!(!redacted.contains("https://other.test"));
 }

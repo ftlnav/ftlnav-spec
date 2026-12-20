@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs,
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    fmt, fs,
     io::Read,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
@@ -19,8 +19,11 @@ pub const MAX_REQUEST_BYTES: usize = 65_536;
 pub const MAX_RESPONSE_BYTES: usize = 1_048_576;
 pub const DEFAULT_PLAN_TTL_SECS: i64 = 300;
 pub const DEFAULT_DELIVERY_TTL_SECS: i64 = 180;
+pub const DEFAULT_EPHEMERAL_DELIVERY_TTL_SECS: i64 = 60;
 const MAX_PENDING_PLANS: usize = 64;
 const MAX_DELIVERY_SLOTS: usize = 32;
+const MAX_EPHEMERAL_DELIVERY_SLOTS: usize = 32;
+const MAX_CONSUMED_EPHEMERAL_IDS: usize = 512;
 const MAX_OPERATIONS_HISTORY: usize = 512;
 const OPERATIONS_FILE: &str = "v2-operations.json";
 const OPERATIONS_INIT_MARKER: &str = "v2-operations.initialized";
@@ -113,6 +116,10 @@ pub enum Method {
     TelemetrySeries,
     #[serde(rename = "telemetry.events")]
     TelemetryEvents,
+    #[serde(rename = "subscription.delivery.reveal")]
+    SubscriptionDeliveryReveal,
+    #[serde(rename = "subscription.delivery.export")]
+    SubscriptionDeliveryExport,
 }
 
 impl Method {
@@ -151,6 +158,8 @@ impl Method {
             Self::TelemetrySnapshot => "telemetry.snapshot",
             Self::TelemetrySeries => "telemetry.series",
             Self::TelemetryEvents => "telemetry.events",
+            Self::SubscriptionDeliveryReveal => "subscription.delivery.reveal",
+            Self::SubscriptionDeliveryExport => "subscription.delivery.export",
         }
     }
 }
@@ -187,6 +196,10 @@ pub enum Action {
     SubscriptionRotateCredentials,
     #[serde(rename = "subscription.export")]
     SubscriptionExport,
+    #[serde(rename = "subscription.delivery.import")]
+    SubscriptionDeliveryImport,
+    #[serde(rename = "subscription.delivery.mode")]
+    SubscriptionDeliveryMode,
     #[serde(rename = "routing.set_default")]
     RoutingSetDefault,
     #[serde(rename = "rules.refresh")]
@@ -247,6 +260,8 @@ impl Action {
             Self::SubscriptionRotateUrl => "subscription.rotate_url",
             Self::SubscriptionRotateCredentials => "subscription.rotate_credentials",
             Self::SubscriptionExport => "subscription.export",
+            Self::SubscriptionDeliveryImport => "subscription.delivery.import",
+            Self::SubscriptionDeliveryMode => "subscription.delivery.mode",
             Self::RoutingSetDefault => "routing.set_default",
             Self::RulesRefresh => "rules.refresh",
             Self::RulesStage => "rules.stage",
@@ -287,6 +302,8 @@ impl Action {
             Self::SubscriptionRotateUrl,
             Self::SubscriptionRotateCredentials,
             Self::SubscriptionExport,
+            Self::SubscriptionDeliveryImport,
+            Self::SubscriptionDeliveryMode,
             Self::RoutingSetDefault,
             Self::RulesRefresh,
             Self::RulesStage,
@@ -327,6 +344,7 @@ impl Action {
                 | Self::SubscriptionTransition
                 | Self::SubscriptionRotateUrl
                 | Self::SubscriptionRotateCredentials
+                | Self::SubscriptionDeliveryMode
                 | Self::RulesActivate
                 | Self::RulesRollback
                 | Self::FederationApprove
@@ -544,6 +562,21 @@ impl ResponseEnvelope {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeliveryCapabilities {
+    pub api_version: u16,
+    pub default_mode: String,
+    pub supported_modes: Vec<String>,
+    pub vault_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_error: Option<String>,
+    pub supports_reveal: bool,
+    pub supports_import: bool,
+    pub supports_mode_change: bool,
+    pub supports_managed_export: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CapabilitiesResult {
@@ -557,6 +590,8 @@ pub struct CapabilitiesResult {
     pub write_actions: Vec<Action>,
     pub controlled_cli_only: Vec<String>,
     pub permissions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<DeliveryCapabilities>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -750,6 +785,52 @@ pub struct DeliveryParams {
     pub operation_id: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeliveryRevealParams {
+    pub actor_id: String,
+    pub session_id: String,
+    pub subscription_id: String,
+    #[serde(default)]
+    pub expected_url_generation: Option<u64>,
+    #[serde(default)]
+    pub include_yaml: bool,
+    #[serde(default)]
+    pub confirm: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeliveryExportParams {
+    pub actor_id: String,
+    pub session_id: String,
+    pub subscription_id: String,
+    pub format: String,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub expected_url_generation: Option<u64>,
+    #[serde(default)]
+    pub confirm: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeliveryBinding {
+    pub instance_id: String,
+    pub subscription_id: String,
+    pub url_generation: u64,
+    pub digest_hex: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EphemeralDeliveryTicket {
+    pub delivery_id: String,
+    pub expires_at: String,
+    pub one_time: bool,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OperationState {
@@ -810,11 +891,51 @@ struct StoredPlan {
     consumed: bool,
 }
 
+impl Drop for StoredPlan {
+    fn drop(&mut self) {
+        scrub_json_value(&mut self.payload);
+    }
+}
+
 struct DeliverySlot {
     actor_id: String,
     session_id: String,
     expires_unix: i64,
+    binding: Option<DeliveryBinding>,
     payload: DeliveryPayload,
+}
+
+impl Drop for DeliverySlot {
+    fn drop(&mut self) {
+        scrub_json_value(&mut self.payload.content);
+    }
+}
+
+/// Best-effort in-memory overwrite of string buffers inside a JSON value before drop.
+pub fn scrub_json_value(value: &mut Value) {
+    match value {
+        Value::String(s) => {
+            // SAFETY: Overwriting UTF-8 string bytes with 0x00 keeps valid UTF-8.
+            unsafe {
+                s.as_bytes_mut().fill(0);
+            }
+            s.clear();
+        }
+        Value::Array(items) => {
+            for item in items.iter_mut() {
+                scrub_json_value(item);
+            }
+            items.clear();
+        }
+        Value::Object(map) => {
+            for (_, v) in map.iter_mut() {
+                scrub_json_value(v);
+            }
+            map.clear();
+        }
+        _ => {}
+    }
+    *value = Value::Null;
 }
 
 fn default_journal_schema_version() -> u16 {
@@ -882,6 +1003,8 @@ pub struct OperationCoordinator {
     root: PathBuf,
     plans: BTreeMap<String, StoredPlan>,
     deliveries: BTreeMap<String, DeliverySlot>,
+    ephemeral_deliveries: BTreeMap<String, DeliverySlot>,
+    consumed_ephemeral: VecDeque<String>,
     operations: Vec<OperationRecord>,
     by_idempotency: BTreeMap<String, String>,
     journal: JournalStatus,
@@ -989,6 +1112,8 @@ impl OperationCoordinator {
                     root: root.to_owned(),
                     plans: BTreeMap::new(),
                     deliveries: BTreeMap::new(),
+                    ephemeral_deliveries: BTreeMap::new(),
+                    consumed_ephemeral: VecDeque::new(),
                     operations: persisted.operations,
                     by_idempotency,
                     journal: JournalStatus::ok(),
@@ -1024,6 +1149,8 @@ impl OperationCoordinator {
                             root: root.to_owned(),
                             plans: BTreeMap::new(),
                             deliveries: BTreeMap::new(),
+                            ephemeral_deliveries: BTreeMap::new(),
+                            consumed_ephemeral: VecDeque::new(),
                             operations: Vec::new(),
                             by_idempotency: BTreeMap::new(),
                             journal: JournalStatus::ok(),
@@ -1069,6 +1196,8 @@ impl OperationCoordinator {
             root: root.to_owned(),
             plans: BTreeMap::new(),
             deliveries: BTreeMap::new(),
+            ephemeral_deliveries: BTreeMap::new(),
+            consumed_ephemeral: VecDeque::new(),
             operations,
             by_idempotency,
             journal: JournalStatus::locked(reason, message),
@@ -1173,10 +1302,34 @@ impl OperationCoordinator {
         }
     }
 
+    fn record_consumed_ephemeral(&mut self, id: String) {
+        if self
+            .consumed_ephemeral
+            .iter()
+            .any(|existing| existing == &id)
+        {
+            return;
+        }
+        if self.consumed_ephemeral.len() >= MAX_CONSUMED_EPHEMERAL_IDS {
+            self.consumed_ephemeral.pop_front();
+        }
+        self.consumed_ephemeral.push_back(id);
+    }
+
     fn prune(&mut self, now_unix: i64) {
         self.plans
             .retain(|_, p| !p.consumed && p.expires_unix > now_unix);
         self.deliveries.retain(|_, d| d.expires_unix > now_unix);
+        let expired_ephemeral: Vec<String> = self
+            .ephemeral_deliveries
+            .iter()
+            .filter(|(_, d)| d.expires_unix <= now_unix)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for id in expired_ephemeral {
+            self.ephemeral_deliveries.remove(&id);
+            self.record_consumed_ephemeral(id);
+        }
     }
 
     pub fn create_plan(
@@ -1429,6 +1582,7 @@ impl OperationCoordinator {
         self.rebuild_idempotency_index();
         if let Some(stored) = self.plans.get_mut(&params.plan_id) {
             stored.consumed = true;
+            scrub_json_value(&mut stored.payload);
         }
         Ok(CommitReady::Execute(ticket))
     }
@@ -1437,6 +1591,16 @@ impl OperationCoordinator {
         &mut self,
         ticket: &CommitTicket,
         outcome: CommitOutcome,
+        now_unix: i64,
+    ) -> Result<OperationRecord, ErrorBody> {
+        self.record_outcome_with_binding(ticket, outcome, None, now_unix)
+    }
+
+    pub fn record_outcome_with_binding(
+        &mut self,
+        ticket: &CommitTicket,
+        outcome: CommitOutcome,
+        binding: Option<DeliveryBinding>,
         now_unix: i64,
     ) -> Result<OperationRecord, ErrorBody> {
         let now_str = crate::local_admin::utc(now_unix)
@@ -1534,6 +1698,7 @@ impl OperationCoordinator {
                     actor_id: ticket.actor_id.clone(),
                     session_id: ticket.session_id.clone(),
                     expires_unix,
+                    binding,
                     payload: DeliveryPayload {
                         kind,
                         content,
@@ -1547,11 +1712,83 @@ impl OperationCoordinator {
         Ok(record)
     }
 
+    /// Registers a short-lived (<= 60s) ephemeral single-consume delivery slot
+    /// outside the durable operation journal so repeatable reveals never mutate
+    /// business revision or persist secrets.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_ephemeral_delivery(
+        &mut self,
+        actor_id: &str,
+        session_id: &str,
+        kind: String,
+        content: Value,
+        notice: String,
+        binding: Option<DeliveryBinding>,
+        ttl_secs: i64,
+        now_unix: i64,
+    ) -> Result<EphemeralDeliveryTicket, ErrorBody> {
+        if !valid_id(actor_id, 64) || !valid_id(session_id, 64) {
+            return Err(ErrorBody::new(
+                ErrorCode::ValidationFailed,
+                "invalid delivery actor or session identifier",
+            ));
+        }
+        self.prune(now_unix);
+        if self.ephemeral_deliveries.len() >= MAX_EPHEMERAL_DELIVERY_SLOTS
+            && let Some(oldest) = self
+                .ephemeral_deliveries
+                .iter()
+                .min_by_key(|(_, d)| d.expires_unix)
+                .map(|(k, _)| k.clone())
+        {
+            self.ephemeral_deliveries.remove(&oldest);
+            self.record_consumed_ephemeral(oldest);
+        }
+        let bounded_ttl = ttl_secs.clamp(1, DEFAULT_EPHEMERAL_DELIVERY_TTL_SECS);
+        let expires_unix = now_unix.saturating_add(bounded_ttl);
+        let expires_at = crate::local_admin::utc(expires_unix)
+            .ok_or_else(|| ErrorBody::new(ErrorCode::Unavailable, "clock out of range"))?;
+        let delivery_id = generate_id("dlv");
+        self.ephemeral_deliveries.insert(
+            delivery_id.clone(),
+            DeliverySlot {
+                actor_id: actor_id.to_owned(),
+                session_id: session_id.to_owned(),
+                expires_unix,
+                binding,
+                payload: DeliveryPayload {
+                    kind,
+                    content,
+                    notice,
+                    expires_at: expires_at.clone(),
+                    one_time: true,
+                },
+            },
+        );
+        Ok(EphemeralDeliveryTicket {
+            delivery_id,
+            expires_at,
+            one_time: true,
+        })
+    }
+
     pub fn consume_delivery(
         &mut self,
         params: &DeliveryParams,
         now_unix: i64,
     ) -> Result<DeliveryPayload, ErrorBody> {
+        self.consume_delivery_checked(params, now_unix, |_| Ok(()))
+    }
+
+    pub fn consume_delivery_checked<F>(
+        &mut self,
+        params: &DeliveryParams,
+        now_unix: i64,
+        validate: F,
+    ) -> Result<DeliveryPayload, ErrorBody>
+    where
+        F: FnOnce(Option<&DeliveryBinding>) -> Result<(), ErrorBody>,
+    {
         if !valid_id(&params.actor_id, 64)
             || !valid_id(&params.session_id, 64)
             || !valid_id(&params.operation_id, 64)
@@ -1561,11 +1798,21 @@ impl OperationCoordinator {
                 "invalid delivery request identifiers",
             ));
         }
-        let Some(slot) = self.deliveries.get(&params.operation_id) else {
+        let is_ephemeral = self.ephemeral_deliveries.contains_key(&params.operation_id);
+        let slot_ref = if is_ephemeral {
+            self.ephemeral_deliveries.get(&params.operation_id)
+        } else {
+            self.deliveries.get(&params.operation_id)
+        };
+        let Some(slot) = slot_ref else {
             if self
-                .operations
+                .consumed_ephemeral
                 .iter()
-                .any(|op| op.operation_id == params.operation_id && op.has_delivery)
+                .any(|id| id == &params.operation_id)
+                || self
+                    .operations
+                    .iter()
+                    .any(|op| op.operation_id == params.operation_id && op.has_delivery)
             {
                 return Err(ErrorBody::new(
                     ErrorCode::PlanConsumed,
@@ -1584,17 +1831,46 @@ impl OperationCoordinator {
             ));
         }
         if slot.expires_unix <= now_unix {
-            self.deliveries.remove(&params.operation_id);
+            if is_ephemeral {
+                self.ephemeral_deliveries.remove(&params.operation_id);
+                self.record_consumed_ephemeral(params.operation_id.clone());
+            } else {
+                self.deliveries.remove(&params.operation_id);
+            }
             return Err(ErrorBody::new(
                 ErrorCode::PlanExpired,
                 "one-time delivery expired; run an explicit operation to issue new material",
             ));
         }
-        let slot = self
-            .deliveries
-            .remove(&params.operation_id)
-            .expect("slot verified present");
-        Ok(slot.payload)
+        if let Err(err) = validate(slot.binding.as_ref()) {
+            if is_ephemeral {
+                self.ephemeral_deliveries.remove(&params.operation_id);
+                self.record_consumed_ephemeral(params.operation_id.clone());
+            } else {
+                self.deliveries.remove(&params.operation_id);
+            }
+            return Err(err);
+        }
+        let mut slot = if is_ephemeral {
+            let removed = self
+                .ephemeral_deliveries
+                .remove(&params.operation_id)
+                .expect("ephemeral slot verified present");
+            self.record_consumed_ephemeral(params.operation_id.clone());
+            removed
+        } else {
+            self.deliveries
+                .remove(&params.operation_id)
+                .expect("slot verified present")
+        };
+        let payload = DeliveryPayload {
+            kind: std::mem::take(&mut slot.payload.kind),
+            content: std::mem::replace(&mut slot.payload.content, Value::Null),
+            notice: std::mem::take(&mut slot.payload.notice),
+            expires_at: std::mem::take(&mut slot.payload.expires_at),
+            one_time: slot.payload.one_time,
+        };
+        Ok(payload)
     }
 
     pub fn get_operation(&self, id: &str) -> Option<&OperationRecord> {
@@ -1617,7 +1893,6 @@ pub enum CommitReady {
     Execute(CommitTicket),
 }
 
-#[derive(Debug)]
 pub struct CommitTicket {
     pub operation_id: String,
     pub plan_id: String,
@@ -1628,6 +1903,28 @@ pub struct CommitTicket {
     pub resource_id: Option<String>,
     pub revision_before: String,
     pub payload: Value,
+}
+
+impl fmt::Debug for CommitTicket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CommitTicket")
+            .field("operation_id", &self.operation_id)
+            .field("plan_id", &self.plan_id)
+            .field("actor_id", &self.actor_id)
+            .field("session_id", &self.session_id)
+            .field("idempotency_key", &self.idempotency_key)
+            .field("action", &self.action)
+            .field("resource_id", &self.resource_id)
+            .field("revision_before", &self.revision_before)
+            .field("payload", &"[redacted]")
+            .finish()
+    }
+}
+
+impl Drop for CommitTicket {
+    fn drop(&mut self) {
+        scrub_json_value(&mut self.payload);
+    }
 }
 
 #[derive(Deserialize)]
@@ -1835,20 +2132,38 @@ pub fn is_uuid(value: &str) -> bool {
     })
 }
 
-/// Strip file paths, bearer-looking strings, or multiline stack traces from
-/// error summaries before crossing the local admin boundary.
+/// Strip file paths, URIs, bearer-looking strings, or multiline stack traces
+/// from error summaries before crossing the local admin boundary.
 pub fn sanitize_message(raw: &str) -> String {
     let first_line = raw.lines().next().unwrap_or("operation failed").trim();
     let mut cleaned = String::with_capacity(first_line.len().min(200));
+    let is_sensitive = |raw_piece: &str| -> bool {
+        let stripped = raw_piece.trim_matches(|c: char| {
+            matches!(
+                c,
+                '"' | '\'' | ',' | ';' | ':' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '.'
+            )
+        });
+        let looks_high_entropy = stripped.len() >= 40
+            && (stripped.bytes().all(|b| b.is_ascii_hexdigit())
+                || (stripped.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_')
+                }) && stripped.bytes().any(|b| b.is_ascii_digit())
+                    && stripped.bytes().any(|b| b.is_ascii_alphabetic())));
+        stripped.starts_with('/')
+            || stripped.contains("/s/")
+            || stripped.contains("://")
+            || stripped.starts_with("ftlnav-invite")
+            || looks_high_entropy
+    };
     for token in first_line.split_whitespace() {
         if !cleaned.is_empty() {
             cleaned.push(' ');
         }
-        if token.starts_with('/')
-            || token.contains("/s/")
-            || token.starts_with("ftlnav-invite")
-            || token.len() >= 48 && token.bytes().all(|b| b.is_ascii_hexdigit())
-        {
+        let eq_value_sensitive = token
+            .split_once('=')
+            .is_some_and(|(_, rhs)| is_sensitive(rhs));
+        if is_sensitive(token) || eq_value_sensitive {
             cleaned.push_str("[redacted]");
         } else {
             cleaned.push_str(token);
