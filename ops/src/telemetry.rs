@@ -230,6 +230,8 @@ pub struct TelemetrySeriesQuery {
     #[serde(default)]
     pub to_ts: Option<i64>,
     #[serde(default)]
+    pub outpost_instance_id: Option<String>,
+    #[serde(default)]
     pub endpoint_id: Option<String>,
     #[serde(default)]
     pub protocol: Option<String>,
@@ -1026,7 +1028,11 @@ impl TelemetryStore {
         let mut live_up_bps = 0.0f64;
         let mut live_down_bps = 0.0f64;
         let mut has_live = false;
-        let mut by_endpoint: BTreeMap<String, (f64, f64, u64, u64, String)> = BTreeMap::new();
+        // (up_bps, down_bps, up_24h, down_24h, last_ts)
+        let mut by_outpost: BTreeMap<String, (f64, f64, u64, u64, i64)> = BTreeMap::new();
+        // (up_bps, down_bps, up_24h, down_24h, protocol, outpost_instance_id)
+        let mut by_endpoint: BTreeMap<String, (f64, f64, u64, u64, String, String)> =
+            BTreeMap::new();
         let mut by_protocol: BTreeMap<String, (f64, f64, u64, u64)> = BTreeMap::new();
         let mut by_authz: BTreeMap<String, (f64, f64, u64, u64)> = BTreeMap::new();
 
@@ -1042,24 +1048,31 @@ impl TelemetryStore {
                 && let Some(rate) = last.rate_bps
             {
                 has_live = true;
+                let op = by_outpost
+                    .entry(k.outpost_instance_id.clone())
+                    .or_insert((0.0, 0.0, 0, 0, last.ts));
+                op.4 = op.4.max(last.ts);
                 let ep = by_endpoint.entry(k.endpoint_id.clone()).or_insert((
                     0.0,
                     0.0,
                     0,
                     0,
                     k.protocol.clone(),
+                    k.outpost_instance_id.clone(),
                 ));
                 let pr = by_protocol.entry(k.protocol.clone()).or_default();
                 let au = by_authz.entry(k.authorization_id.clone()).or_default();
                 match k.direction {
                     Direction::Upload => {
                         live_up_bps += rate;
+                        op.0 += rate;
                         ep.0 += rate;
                         pr.0 += rate;
                         au.0 += rate;
                     }
                     Direction::Download => {
                         live_down_bps += rate;
+                        op.1 += rate;
                         ep.1 += rate;
                         pr.1 += rate;
                         au.1 += rate;
@@ -1068,13 +1081,17 @@ impl TelemetryStore {
             }
         }
 
+        // Latest recent minute bucket rate per (outpost, endpoint, protocol, authz, dir) for Hub fallback
+        type RecentKey = (String, String, String, String, Direction);
+        let mut latest_recent: BTreeMap<RecentKey, (i64, f64)> = BTreeMap::new();
+
         // Cumulative windows from persisted tiers (1h from minute, 24h from minute, 30d from hour, 365d from day)
         let mut sum_window = |tier: &str,
                               since_ts: i64,
                               fill_breakdowns: bool|
-         -> Result<(u64, u64, f64, f64)> {
+         -> Result<(u64, u64)> {
             let mut stmt = self.conn.prepare(
-                "SELECT endpoint_id, protocol, authorization_id, direction, delta_bytes, peak_rate_bps, bucket_ts
+                "SELECT outpost_instance_id, endpoint_id, protocol, authorization_id, direction, delta_bytes, peak_rate_bps, bucket_ts
                  FROM telemetry_buckets
                  WHERE tier = ?1 AND bucket_ts >= ?2",
             )?;
@@ -1084,32 +1101,58 @@ impl TelemetryStore {
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
-                    r.get::<_, i64>(4)? as u64,
-                    r.get::<_, f64>(5)?,
-                    r.get::<_, i64>(6)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)? as u64,
+                    r.get::<_, f64>(6)?,
+                    r.get::<_, i64>(7)?,
                 ))
             })?;
-            let (mut up, mut down, mut recent_up_bps, mut recent_down_bps) =
-                (0u64, 0u64, 0.0f64, 0.0f64);
+            let (mut up, mut down) = (0u64, 0u64);
             for r in rows {
-                let (ep_id, proto, authz_id, dir_s, bytes, peak, bts) = r?;
+                let (outpost_id, ep_id, proto, authz_id, dir_s, bytes, peak, bts) = r?;
                 if let Some(allowed) = allowed_authz
                     && !allowed.contains(&authz_id)
                 {
                     continue;
                 }
                 let dir = Direction::parse(&dir_s).unwrap_or(Direction::Upload);
-                let is_recent = now_ts - bts <= 120;
+                let is_recent = tier == "minute" && now_ts - bts <= 120;
+                if is_recent && fill_breakdowns {
+                    let key = (
+                        outpost_id.clone(),
+                        ep_id.clone(),
+                        proto.clone(),
+                        authz_id.clone(),
+                        dir,
+                    );
+                    let rate = if peak > 0.0 {
+                        peak
+                    } else {
+                        bytes as f64 / 60.0
+                    };
+                    match latest_recent.get_mut(&key) {
+                        Some((prev_ts, prev_rate)) if bts > *prev_ts => {
+                            *prev_ts = bts;
+                            *prev_rate = rate;
+                        }
+                        None => {
+                            latest_recent.insert(key, (bts, rate));
+                        }
+                        _ => {}
+                    }
+                }
                 match dir {
                     Direction::Upload => {
                         up += bytes;
-                        if is_recent {
-                            recent_up_bps += peak;
-                        }
                         if fill_breakdowns {
+                            let op = by_outpost
+                                .entry(outpost_id.clone())
+                                .or_insert((0.0, 0.0, 0, 0, bts));
+                            op.2 += bytes;
+                            op.4 = op.4.max(bts);
                             by_endpoint
                                 .entry(ep_id)
-                                .or_insert((0.0, 0.0, 0, 0, proto.clone()))
+                                .or_insert((0.0, 0.0, 0, 0, proto.clone(), outpost_id))
                                 .2 += bytes;
                             by_protocol.entry(proto).or_default().2 += bytes;
                             by_authz.entry(authz_id).or_default().2 += bytes;
@@ -1117,13 +1160,15 @@ impl TelemetryStore {
                     }
                     Direction::Download => {
                         down += bytes;
-                        if is_recent {
-                            recent_down_bps += peak;
-                        }
                         if fill_breakdowns {
+                            let op = by_outpost
+                                .entry(outpost_id.clone())
+                                .or_insert((0.0, 0.0, 0, 0, bts));
+                            op.3 += bytes;
+                            op.4 = op.4.max(bts);
                             by_endpoint
                                 .entry(ep_id)
-                                .or_insert((0.0, 0.0, 0, 0, proto.clone()))
+                                .or_insert((0.0, 0.0, 0, 0, proto.clone(), outpost_id))
                                 .3 += bytes;
                             by_protocol.entry(proto).or_default().3 += bytes;
                             by_authz.entry(authz_id).or_default().3 += bytes;
@@ -1131,20 +1176,48 @@ impl TelemetryStore {
                     }
                 }
             }
-            Ok((up, down, recent_up_bps, recent_down_bps))
+            Ok((up, down))
         };
 
-        let (up_1h, down_1h, recent_up_bps, recent_down_bps) =
-            sum_window("minute", now_ts - 3_600, false)?;
-        let (up_24h, down_24h, _, _) = sum_window("minute", now_ts - MINUTE_RETENTION_SECS, true)?;
-        let (up_30d, down_30d, _, _) = sum_window("hour", now_ts - HOUR_RETENTION_SECS, false)?;
-        let (up_365d, down_365d, _, _) = sum_window("day", now_ts - DAY_RETENTION_SECS, false)?;
+        let (up_1h, down_1h) = sum_window("minute", now_ts - 3_600, false)?;
+        let (up_24h, down_24h) = sum_window("minute", now_ts - MINUTE_RETENTION_SECS, true)?;
+        let (up_30d, down_30d) = sum_window("hour", now_ts - HOUR_RETENTION_SECS, false)?;
+        let (up_365d, down_365d) = sum_window("day", now_ts - DAY_RETENTION_SECS, false)?;
 
-        // For Hub (which receives minute buckets rather than raw_5s), use recent bucket peak rate when raw ring is empty
-        if !has_live && (recent_up_bps > 0.0 || recent_down_bps > 0.0) {
-            live_up_bps = recent_up_bps;
-            live_down_bps = recent_down_bps;
-            has_live = true;
+        // For Hub (which receives minute buckets rather than raw_5s), populate per-outpost/endpoint/protocol/authz
+        // rates strictly from each series' latest recent minute bucket (no cross-outpost duplication).
+        if !has_live && !latest_recent.is_empty() {
+            for ((outpost_id, ep_id, proto, authz_id, dir), (bts, rate)) in latest_recent {
+                if rate <= 0.0 {
+                    continue;
+                }
+                has_live = true;
+                let op = by_outpost
+                    .entry(outpost_id.clone())
+                    .or_insert((0.0, 0.0, 0, 0, bts));
+                let ep =
+                    by_endpoint
+                        .entry(ep_id)
+                        .or_insert((0.0, 0.0, 0, 0, proto.clone(), outpost_id));
+                let pr = by_protocol.entry(proto).or_default();
+                let au = by_authz.entry(authz_id).or_default();
+                match dir {
+                    Direction::Upload => {
+                        live_up_bps += rate;
+                        op.0 += rate;
+                        ep.0 += rate;
+                        pr.0 += rate;
+                        au.0 += rate;
+                    }
+                    Direction::Download => {
+                        live_down_bps += rate;
+                        op.1 += rate;
+                        ep.1 += rate;
+                        pr.1 += rate;
+                        au.1 += rate;
+                    }
+                }
+            }
         }
 
         let freshness_secs = self.last_sample_ts.map(|ts| (now_ts - ts).max(0));
@@ -1173,8 +1246,17 @@ impl TelemetryStore {
                 "30d": { "upload": up_30d, "download": down_30d, "total": up_30d + down_30d },
                 "365d": { "upload": up_365d, "download": down_365d, "total": up_365d + down_365d },
             },
-            "by_endpoint": by_endpoint.into_iter().map(|(id, (u_bps, d_bps, u_24, d_24, proto))| json!({
+            "by_outpost": by_outpost.into_iter().map(|(id, (u_bps, d_bps, u_24, d_24, last_ts))| json!({
+                "outpost_instance_id": id,
+                "upload_bps": (u_bps * 100.0).round() / 100.0,
+                "download_bps": (d_bps * 100.0).round() / 100.0,
+                "upload_bytes_24h": u_24,
+                "download_bytes_24h": d_24,
+                "last_bucket_at": utc_rfc3339(last_ts),
+            })).collect::<Vec<_>>(),
+            "by_endpoint": by_endpoint.into_iter().map(|(id, (u_bps, d_bps, u_24, d_24, proto, outpost_id))| json!({
                 "endpoint_id": id,
+                "outpost_instance_id": outpost_id,
                 "protocol": proto,
                 "upload_bps": (u_bps * 100.0).round() / 100.0,
                 "download_bps": (d_bps * 100.0).round() / 100.0,
@@ -1200,6 +1282,9 @@ impl TelemetryStore {
     }
 
     /// Query bounded time-series points across any of the 4 tiers (`raw_5s`, `minute`, `hour`, `day`).
+    /// Never truncates old points when exceeding `max_points`; instead performs full-window
+    /// bounded downsampling preserving exact byte totals, peak rates, missing intervals,
+    /// and true `measured_buckets / expected_buckets` coverage.
     pub fn query_series(
         &self,
         query: &TelemetrySeriesQuery,
@@ -1212,17 +1297,23 @@ impl TelemetryStore {
         let from_ts = query
             .from_ts
             .unwrap_or(default_from)
-            .max(to_ts - res.max_retention_secs());
+            .max(to_ts - res.max_retention_secs())
+            .min(to_ts);
         let max_points = query
             .max_points
             .unwrap_or(MAX_QUERY_POINTS)
             .clamp(1, MAX_QUERY_POINTS);
 
-        // Map bucket_ts -> (upload_bytes, download_bytes, upload_bps, download_bps, has_gap, obs_count)
+        // Map bucket_ts -> (upload_bytes, download_bytes, peak_up_bps, peak_down_bps, has_gap, obs_count)
         let mut timeline: BTreeMap<i64, (u64, u64, f64, f64, bool, u32)> = BTreeMap::new();
 
         if res == TelemetryResolution::Raw5s {
             for (k, ring) in &self.raw_ring {
+                if let Some(op) = &query.outpost_instance_id
+                    && &k.outpost_instance_id != op
+                {
+                    continue;
+                }
                 if let Some(ep) = &query.endpoint_id
                     && &k.endpoint_id != ep
                 {
@@ -1257,11 +1348,11 @@ impl TelemetryStore {
                         match k.direction {
                             Direction::Upload => {
                                 entry.0 += d;
-                                entry.2 += r;
+                                entry.2 = entry.2.max(r);
                             }
                             Direction::Download => {
                                 entry.1 += d;
-                                entry.3 += r;
+                                entry.3 = entry.3.max(r);
                             }
                         }
                         entry.5 += 1;
@@ -1270,10 +1361,9 @@ impl TelemetryStore {
             }
         } else {
             let tier = res.as_str();
-            let step_f = res.bucket_secs() as f64;
             let mut stmt = self.conn.prepare(
-                "SELECT endpoint_id, protocol, authorization_id, direction, bucket_ts,
-                        delta_bytes, samples_observed, gap_count
+                "SELECT outpost_instance_id, endpoint_id, protocol, authorization_id, direction, bucket_ts,
+                        delta_bytes, peak_rate_bps, samples_observed, gap_count
                  FROM telemetry_buckets
                  WHERE tier = ?1 AND bucket_ts >= ?2 AND bucket_ts <= ?3
                  ORDER BY bucket_ts ASC",
@@ -1284,14 +1374,21 @@ impl TelemetryStore {
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
-                    r.get::<_, i64>(4)?,
-                    r.get::<_, i64>(5)? as u64,
-                    r.get::<_, u32>(6)?,
-                    r.get::<_, u32>(7)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)? as u64,
+                    r.get::<_, f64>(7)?,
+                    r.get::<_, u32>(8)?,
+                    r.get::<_, u32>(9)?,
                 ))
             })?;
             for r in rows {
-                let (ep_id, proto, authz_id, dir_s, bts, bytes, obs, gaps) = r?;
+                let (outpost_id, ep_id, proto, authz_id, dir_s, bts, bytes, peak, obs, gaps) = r?;
+                if let Some(op) = &query.outpost_instance_id
+                    && &outpost_id != op
+                {
+                    continue;
+                }
                 if let Some(ep) = &query.endpoint_id
                     && &ep_id != ep
                 {
@@ -1319,41 +1416,102 @@ impl TelemetryStore {
                 match Direction::parse(&dir_s).unwrap_or(Direction::Upload) {
                     Direction::Upload => {
                         entry.0 += bytes;
-                        entry.2 += bytes as f64 / step_f;
+                        entry.2 += peak;
                     }
                     Direction::Download => {
                         entry.1 += bytes;
-                        entry.3 += bytes as f64 / step_f;
+                        entry.3 += peak;
                     }
                 }
                 entry.5 += obs;
             }
         }
 
-        let mut points: Vec<Value> = timeline
-            .into_iter()
-            .map(|(bts, (u_b, d_b, u_r, d_r, gap, obs))| {
-                let measured = obs > 0;
-                json!({
-                    "ts": bts,
-                    "at": utc_rfc3339(bts),
-                    "upload_bytes": if measured { Some(u_b) } else { None },
-                    "download_bytes": if measured { Some(d_b) } else { None },
-                    "upload_bps": if measured { Some((u_r * 100.0).round() / 100.0) } else { None },
-                    "download_bps": if measured { Some((d_r * 100.0).round() / 100.0) } else { None },
-                    "gap": gap,
-                    "quality": if !measured { "missing" } else if gap { "partial" } else { "measured" },
-                })
-            })
-            .collect();
+        let source_step = res.bucket_secs();
+        let aligned_from = align_bucket(from_ts, res);
+        let aligned_to = align_bucket(to_ts, res);
+        let expected_buckets =
+            (((aligned_to - aligned_from).max(0) / source_step) + 1).max(1) as usize;
+        let measured_buckets = timeline.values().filter(|v| v.5 > 0).count();
+        let coverage = (measured_buckets as f64 / expected_buckets as f64).min(1.0);
+        let points_before_downsample = timeline.len();
 
-        if points.len() > max_points {
-            let skip = points.len() - max_points;
-            points.drain(0..skip);
-        }
+        // Full-window bounded downsampling when raw buckets exceed `max_points`:
+        // preserves entire [from_ts, to_ts] range, exact byte totals, peak rates, and gaps.
+        let (downsampled, effective_bucket_secs, points): (bool, i64, Vec<Value>) =
+            if points_before_downsample > max_points {
+                let group_factor = (expected_buckets.div_ceil(max_points) as i64)
+                    .max(points_before_downsample.div_ceil(max_points) as i64)
+                    .max(2);
+                let eff_step = source_step * group_factor;
+                let eff_step_f = eff_step as f64;
+                // super_ts -> (up_bytes, down_bytes, peak_up_bps, peak_down_bps, has_gap, obs_sum, measured_sub_count)
+                type GroupedRow = (u64, u64, f64, f64, bool, u32, u32);
+                let mut grouped: BTreeMap<i64, GroupedRow> = BTreeMap::new();
+                for (bts, (u_b, d_b, p_u, p_d, gap, obs)) in timeline {
+                    let sb_ts = aligned_from + ((bts - aligned_from).max(0) / eff_step) * eff_step;
+                    let e = grouped
+                        .entry(sb_ts)
+                        .or_insert((0, 0, 0.0, 0.0, false, 0, 0));
+                    e.0 += u_b;
+                    e.1 += d_b;
+                    e.2 = e.2.max(p_u);
+                    e.3 = e.3.max(p_d);
+                    if gap {
+                        e.4 = true;
+                    }
+                    e.5 += obs;
+                    if obs > 0 {
+                        e.6 += 1;
+                    }
+                }
+                let mut out: Vec<Value> = Vec::with_capacity(grouped.len());
+                for (sb_ts, (u_b, d_b, p_u, p_d, gap, obs, sub_measured)) in grouped {
+                    let measured = obs > 0;
+                    let partial = gap || (sub_measured as i64) < group_factor;
+                    let avg_u = u_b as f64 / eff_step_f;
+                    let avg_d = d_b as f64 / eff_step_f;
+                    out.push(json!({
+                        "ts": sb_ts,
+                        "at": utc_rfc3339(sb_ts),
+                        "upload_bytes": if measured { Some(u_b) } else { None },
+                        "download_bytes": if measured { Some(d_b) } else { None },
+                        "upload_bps": if measured { Some((avg_u * 100.0).round() / 100.0) } else { None },
+                        "download_bps": if measured { Some((avg_d * 100.0).round() / 100.0) } else { None },
+                        "peak_upload_bps": if measured { Some((p_u.max(avg_u) * 100.0).round() / 100.0) } else { None },
+                        "peak_download_bps": if measured { Some((p_d.max(avg_d) * 100.0).round() / 100.0) } else { None },
+                        "gap": partial,
+                        "quality": if !measured { "missing" } else if partial { "partial" } else { "measured" },
+                    }));
+                }
+                (true, eff_step, out)
+            } else {
+                let step_f = source_step as f64;
+                let out: Vec<Value> = timeline
+                    .into_iter()
+                    .map(|(bts, (u_b, d_b, p_u, p_d, gap, obs))| {
+                        let measured = obs > 0;
+                        let avg_u = u_b as f64 / step_f;
+                        let avg_d = d_b as f64 / step_f;
+                        json!({
+                            "ts": bts,
+                            "at": utc_rfc3339(bts),
+                            "upload_bytes": if measured { Some(u_b) } else { None },
+                            "download_bytes": if measured { Some(d_b) } else { None },
+                            "upload_bps": if measured { Some((avg_u * 100.0).round() / 100.0) } else { None },
+                            "download_bps": if measured { Some((avg_d * 100.0).round() / 100.0) } else { None },
+                            "peak_upload_bps": if measured { Some((p_u.max(avg_u) * 100.0).round() / 100.0) } else { None },
+                            "peak_download_bps": if measured { Some((p_d.max(avg_d) * 100.0).round() / 100.0) } else { None },
+                            "gap": gap,
+                            "quality": if !measured { "missing" } else if gap { "partial" } else { "measured" },
+                        })
+                    })
+                    .collect();
+                (false, source_step, out)
+            };
 
-        let expected_buckets = (((to_ts - from_ts).max(0)) / res.bucket_secs()).max(1) as usize;
-        let coverage = (points.len() as f64 / expected_buckets as f64).min(1.0);
+        let first_point_ts = points.first().and_then(|p| p["ts"].as_i64());
+        let last_point_ts = points.last().and_then(|p| p["ts"].as_i64());
 
         Ok(json!({
             "schema_version": TELEMETRY_SCHEMA_VERSION,
@@ -1361,7 +1519,15 @@ impl TelemetryStore {
             "resolution": res.as_str(),
             "from_ts": from_ts,
             "to_ts": to_ts,
-            "bucket_secs": res.bucket_secs(),
+            "source_bucket_secs": source_step,
+            "bucket_secs": effective_bucket_secs,
+            "downsampled": downsampled,
+            "points_before_downsample": points_before_downsample,
+            "points_returned": points.len(),
+            "measured_buckets": measured_buckets,
+            "expected_buckets": expected_buckets,
+            "first_point_ts": first_point_ts,
+            "last_point_ts": last_point_ts,
             "coverage": (coverage * 1000.0).round() / 1000.0,
             "points": points,
         }))
@@ -1509,5 +1675,142 @@ mod tests {
             .enforce_retention_and_budget(base_ts + 900 * 60)
             .unwrap();
         assert!(rep.watermark_pruned > 0 || rep.watermark_exceeded);
+    }
+
+    #[test]
+    fn p0_02_full_24h_minute_query_downsamples_without_truncating_first_half() {
+        let dir = tempdir().unwrap();
+        let mut store = TelemetryStore::open(dir.path(), DEFAULT_MAX_STORAGE_BYTES).unwrap();
+        let start_ts = 1_760_000_040i64; // aligned to 60s
+        let mut buckets = Vec::with_capacity(1440);
+        let mut total_expected_bytes = 0u64;
+        for m in 0..1440i64 {
+            // Inject an explicit 10-minute missing outage gap at minutes 500..510
+            if (500..510).contains(&m) {
+                continue;
+            }
+            let bytes = if m == 120 { 600_000 } else { 6_000 }; // spike at minute 120 (first half!)
+            total_expected_bytes += bytes;
+            buckets.push(BucketRecord {
+                outpost_instance_id: "outpost-1".into(),
+                endpoint_id: "ep1".into(),
+                protocol: "hysteria2".into(),
+                authorization_id: "authz-1".into(),
+                direction: Direction::Download,
+                counter_epoch: 1,
+                bucket_ts: start_ts + m * 60,
+                delta_bytes: bytes,
+                samples_observed: 12,
+                samples_expected: 12,
+                peak_rate_bps: bytes as f64 / 60.0,
+                gap_count: 0,
+                reset_count: 0,
+                last_seq: (m + 1) as u64,
+            });
+        }
+        let to_ts = start_ts + 1439 * 60;
+        store.ingest_remote_buckets(&buckets, to_ts).unwrap();
+        let res = store
+            .query_series(
+                &TelemetrySeriesQuery {
+                    resolution: Some(TelemetryResolution::Minute),
+                    from_ts: Some(start_ts),
+                    to_ts: Some(to_ts),
+                    max_points: Some(720),
+                    ..Default::default()
+                },
+                to_ts,
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(res["downsampled"], true);
+        let pts = res["points"].as_array().unwrap();
+        assert!(pts.len() <= 720, "bounded to <= max_points: {}", pts.len());
+        // First half MUST NOT be truncated!
+        assert_eq!(res["first_point_ts"].as_i64().unwrap(), start_ts);
+        assert!(res["last_point_ts"].as_i64().unwrap() >= to_ts - 180);
+        // Exact byte conservation across entire 24h window
+        let sum_bytes: u64 = pts
+            .iter()
+            .filter_map(|p| p["download_bytes"].as_u64())
+            .sum();
+        assert_eq!(sum_bytes, total_expected_bytes);
+        // Spike from minute 120 preserved in peak_download_bps
+        let max_peak = pts
+            .iter()
+            .filter_map(|p| p["peak_download_bps"].as_f64())
+            .fold(0.0f64, f64::max);
+        assert!(
+            max_peak >= 9999.0,
+            "expected spike preserved, got {max_peak}"
+        );
+        // True coverage = 1430 / 1440 ≈ 0.993 (not distorted by downsampling)
+        assert_eq!(res["measured_buckets"].as_u64().unwrap(), 1430);
+        assert_eq!(res["expected_buckets"].as_u64().unwrap(), 1440);
+        let cov = res["coverage"].as_f64().unwrap();
+        assert!((cov - 0.993).abs() < 0.002, "unexpected coverage {cov}");
+    }
+
+    #[test]
+    fn p0_01_snapshot_splits_asymmetric_outpost_bytes_and_rates_without_duplication() {
+        let dir = tempdir().unwrap();
+        let mut store = TelemetryStore::open(dir.path(), DEFAULT_MAX_STORAGE_BYTES).unwrap();
+        let now_ts = 1_760_100_000i64;
+        let bts = align_bucket(now_ts - 60, TelemetryResolution::Minute);
+        let b_o1 = vec![BucketRecord {
+            outpost_instance_id: "outpost-alpha".into(),
+            endpoint_id: "ep-a".into(),
+            protocol: "hysteria2".into(),
+            authorization_id: "authz-1".into(),
+            direction: Direction::Download,
+            counter_epoch: 1,
+            bucket_ts: bts,
+            delta_bytes: 100_000,
+            samples_observed: 12,
+            samples_expected: 12,
+            peak_rate_bps: 2_000.0,
+            gap_count: 0,
+            reset_count: 0,
+            last_seq: 1,
+        }];
+        let b_o2 = vec![BucketRecord {
+            outpost_instance_id: "outpost-beta".into(),
+            endpoint_id: "ep-b".into(),
+            protocol: "vless-reality".into(),
+            authorization_id: "authz-1".into(),
+            direction: Direction::Download,
+            counter_epoch: 1,
+            bucket_ts: bts,
+            delta_bytes: 300_000,
+            samples_observed: 12,
+            samples_expected: 12,
+            peak_rate_bps: 6_000.0,
+            gap_count: 0,
+            reset_count: 0,
+            last_seq: 1,
+        }];
+        store.ingest_remote_buckets(&b_o1, now_ts).unwrap();
+        store.ingest_remote_buckets(&b_o2, now_ts).unwrap();
+
+        let snap = store.snapshot(now_ts, None).unwrap();
+        assert_eq!(
+            snap["totals_bytes"]["24h"]["download"].as_u64().unwrap(),
+            400_000
+        );
+        let by_op = snap["by_outpost"].as_array().unwrap();
+        assert_eq!(by_op.len(), 2);
+        let alpha = by_op
+            .iter()
+            .find(|x| x["outpost_instance_id"] == "outpost-alpha")
+            .unwrap();
+        let beta = by_op
+            .iter()
+            .find(|x| x["outpost_instance_id"] == "outpost-beta")
+            .unwrap();
+        assert_eq!(alpha["download_bytes_24h"].as_u64().unwrap(), 100_000);
+        assert_eq!(beta["download_bytes_24h"].as_u64().unwrap(), 300_000);
+        assert_eq!(alpha["download_bps"].as_f64().unwrap(), 2_000.0);
+        assert_eq!(beta["download_bps"].as_f64().unwrap(), 6_000.0);
     }
 }
