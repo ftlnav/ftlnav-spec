@@ -105,6 +105,14 @@ pub enum Method {
     OperationsCommit,
     #[serde(rename = "operations.delivery")]
     OperationsDelivery,
+    #[serde(rename = "telemetry.capabilities")]
+    TelemetryCapabilities,
+    #[serde(rename = "telemetry.snapshot")]
+    TelemetrySnapshot,
+    #[serde(rename = "telemetry.series")]
+    TelemetrySeries,
+    #[serde(rename = "telemetry.events")]
+    TelemetryEvents,
 }
 
 impl Method {
@@ -139,6 +147,10 @@ impl Method {
             Self::OperationsPlan => "operations.plan",
             Self::OperationsCommit => "operations.commit",
             Self::OperationsDelivery => "operations.delivery",
+            Self::TelemetryCapabilities => "telemetry.capabilities",
+            Self::TelemetrySnapshot => "telemetry.snapshot",
+            Self::TelemetrySeries => "telemetry.series",
+            Self::TelemetryEvents => "telemetry.events",
         }
     }
 }
@@ -1098,13 +1110,17 @@ impl OperationCoordinator {
         if fs::symlink_metadata(&path).is_ok() {
             if archive_existing {
                 let ts = now_unix();
-                let backup = root.join(format!("{OPERATIONS_FILE}.corrupt.{ts}"));
+                let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
+                let backup = root.join(format!("{OPERATIONS_FILE}.corrupt.{ts}.{seq}"));
                 fs::rename(&path, &backup).map_err(|_| {
                     ErrorBody::new(
                         ErrorCode::Unavailable,
                         "failed to archive existing operation journal during native recovery",
                     )
                 })?;
+                if let Ok(dir) = fs::File::open(root) {
+                    let _ = dir.sync_all();
+                }
                 archived = Some(backup);
             } else {
                 fs::remove_file(&path).map_err(|_| {

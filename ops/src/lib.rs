@@ -14,5 +14,6 @@ mod private;
 pub mod progress;
 mod rfc2136;
 pub mod setup;
+pub mod telemetry;
 pub mod terminal;
 mod terminal_text;

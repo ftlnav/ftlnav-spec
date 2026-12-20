@@ -18,6 +18,7 @@ hickory-net = { version = "=0.26.4", default-features = false, features = ["dnss
 hickory-proto = { version = "=0.26.4", default-features = false, features = ["dnssec-ring", "std"] }
 libc = "0.2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
