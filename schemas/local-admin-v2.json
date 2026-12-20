@@ -41,7 +41,13 @@
         "operations.list",
         "operations.plan",
         "operations.commit",
-        "operations.delivery"
+        "operations.delivery",
+        "telemetry.capabilities",
+        "telemetry.snapshot",
+        "telemetry.series",
+        "telemetry.events",
+        "subscription.delivery.reveal",
+        "subscription.delivery.export"
       ]
     },
     "Action": {
@@ -62,6 +68,8 @@
         "subscription.rotate_url",
         "subscription.rotate_credentials",
         "subscription.export",
+        "subscription.delivery.import",
+        "subscription.delivery.mode",
         "routing.set_default",
         "rules.refresh",
         "rules.stage",
