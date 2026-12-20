@@ -450,6 +450,7 @@ fn fault_injected_persist_failures_guard_before_and_after_execution() {
     };
 
     // Part A: Inject persist failure BEFORE execution (directory blocks atomic rename even as root).
+    std::fs::remove_file(&journal_path).unwrap();
     std::fs::create_dir(&journal_path).unwrap();
     assert_eq!(
         coord
@@ -490,21 +491,33 @@ fn fault_injected_persist_failures_guard_before_and_after_execution() {
         )
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::OutcomeUnknown);
+    assert!(coord.is_locked());
+    assert_eq!(
+        coord.journal_status().reason.as_deref(),
+        Some("journal_persist_failed")
+    );
+    // Safe read-only inspection still returns outcome_unknown while mutations remain locked.
+    let in_proc_op = coord.get_operation(&ticket.operation_id).unwrap();
+    assert_eq!(in_proc_op.state, OperationState::OutcomeUnknown);
+    assert!(!in_proc_op.has_delivery);
+    assert_eq!(
+        coord
+            .prepare_commit(&commit, rev2, None, now + 3)
+            .unwrap_err()
+            .code,
+        ErrorCode::Unavailable
+    );
 
-    // In-process retry with same idempotency_key replays `outcome_unknown` (never executes twice!).
-    let CommitReady::Replay(in_proc_replay) =
-        coord.prepare_commit(&commit, rev2, None, now + 3).unwrap()
-    else {
-        panic!("expected replay after outcome persist failure");
-    };
-    assert_eq!(in_proc_replay.operation_id, ticket.operation_id);
-    assert_eq!(in_proc_replay.state, OperationState::OutcomeUnknown);
-    assert!(!in_proc_replay.has_delivery);
-
-    // Restore the on-disk `running` journal left prior to the failed rename, then restart.
+    // Restore the on-disk `running` journal (0600) left prior to the failed rename, then restart.
     std::fs::remove_dir(&journal_path).unwrap();
     std::fs::write(&journal_path, persisted_running).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&journal_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let mut reopened = OperationCoordinator::open(dir.path());
+    assert!(!reopened.is_locked());
     let CommitReady::Replay(after_restart) = reopened
         .prepare_commit(&commit, rev2, None, now + 4)
         .unwrap()
@@ -513,4 +526,154 @@ fn fault_injected_persist_failures_guard_before_and_after_execution() {
     };
     assert_eq!(after_restart.operation_id, ticket.operation_id);
     assert_eq!(after_restart.state, OperationState::OutcomeUnknown);
+}
+
+#[test]
+fn corrupt_unreadable_missing_incompatible_and_recovery_persist_failure_fail_closed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let rev1 = "rev:eeeeeeeeeeeeeeeeeeeeeeee";
+    let now = 1_760_000_500;
+    let plan_params = PlanParams {
+        actor_id: "op-lock".into(),
+        session_id: "sess-lock".into(),
+        action: Action::UserCreate,
+        resource_id: None,
+        if_revision: Some(rev1.into()),
+        if_digest: None,
+        idempotency_key: "idem-lock-1".into(),
+        payload: json!({"name": "blocked-user"}),
+    };
+    let impact = PlanImpact {
+        summary: "Create user".into(),
+        affected_objects: vec!["user:blocked-user".into()],
+        affects_connections: false,
+        requires_restart: false,
+        diff: json!({"name": "blocked-user"}),
+        warnings: vec![],
+    };
+
+    // 1. Malformed/corrupt journal -> locked, original bytes preserved untouched, writes blocked, reads allowed.
+    let dir_corrupt = tempdir().unwrap();
+    let corrupt_path = dir_corrupt.path().join("v2-operations.json");
+    std::fs::write(&corrupt_path, b"{corrupt json !!!").unwrap();
+    std::fs::set_permissions(&corrupt_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut c_corrupt = OperationCoordinator::open(dir_corrupt.path());
+    assert!(c_corrupt.is_locked());
+    assert_eq!(
+        c_corrupt.journal_status().reason.as_deref(),
+        Some("journal_corrupt")
+    );
+    assert_eq!(
+        c_corrupt
+            .create_plan(&plan_params, rev1, None, impact.clone(), now)
+            .unwrap_err()
+            .code,
+        ErrorCode::Unavailable
+    );
+    assert_eq!(std::fs::read(&corrupt_path).unwrap(), b"{corrupt json !!!");
+    assert!(c_corrupt.list_operations().is_empty());
+
+    // Bounded native recovery archives corrupt file and unlocks after restart.
+    let archived = OperationCoordinator::recover_journal(dir_corrupt.path(), true)
+        .unwrap()
+        .expect("corrupt archive path");
+    assert_eq!(std::fs::read(&archived).unwrap(), b"{corrupt json !!!");
+    let mut c_recovered = OperationCoordinator::open(dir_corrupt.path());
+    assert!(!c_recovered.is_locked());
+    assert!(
+        c_recovered
+            .create_plan(&plan_params, rev1, None, impact.clone(), now)
+            .is_ok()
+    );
+
+    // 2. Permissive mode (0644) / symlink -> fail-closed journal_unreadable.
+    let dir_mode = tempdir().unwrap();
+    let mode_path = dir_mode.path().join("v2-operations.json");
+    std::fs::write(&mode_path, br#"{"schema_version":1,"operations":[]}"#).unwrap();
+    std::fs::set_permissions(&mode_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let c_mode = OperationCoordinator::open(dir_mode.path());
+    assert!(c_mode.is_locked());
+    assert_eq!(
+        c_mode.journal_status().reason.as_deref(),
+        Some("journal_unreadable")
+    );
+
+    let dir_sym = tempdir().unwrap();
+    let real_target = dir_sym.path().join("other.json");
+    std::fs::write(&real_target, br#"{"schema_version":1,"operations":[]}"#).unwrap();
+    std::fs::set_permissions(&real_target, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::os::unix::fs::symlink(&real_target, dir_sym.path().join("v2-operations.json")).unwrap();
+    let c_sym = OperationCoordinator::open(dir_sym.path());
+    assert!(c_sym.is_locked());
+    assert_eq!(
+        c_sym.journal_status().reason.as_deref(),
+        Some("journal_unreadable")
+    );
+
+    // 3. Incompatible schema version -> fail-closed journal_incompatible_schema.
+    let dir_schema = tempdir().unwrap();
+    let schema_path = dir_schema.path().join("v2-operations.json");
+    std::fs::write(&schema_path, br#"{"schema_version":99,"operations":[]}"#).unwrap();
+    std::fs::set_permissions(&schema_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let c_schema = OperationCoordinator::open(dir_schema.path());
+    assert!(c_schema.is_locked());
+    assert_eq!(
+        c_schema.journal_status().reason.as_deref(),
+        Some("journal_incompatible_schema")
+    );
+
+    // 4. Missing journal on an already-initialized instance -> fail-closed journal_missing_after_init.
+    let dir_missing = tempdir().unwrap();
+    let c_init = OperationCoordinator::open(dir_missing.path());
+    assert!(!c_init.is_locked());
+    drop(c_init);
+    std::fs::remove_file(dir_missing.path().join("v2-operations.json")).unwrap();
+    let mut c_missing = OperationCoordinator::open(dir_missing.path());
+    assert!(c_missing.is_locked());
+    assert_eq!(
+        c_missing.journal_status().reason.as_deref(),
+        Some("journal_missing_after_init")
+    );
+    assert_eq!(
+        c_missing
+            .create_plan(&plan_params, rev1, None, impact.clone(), now)
+            .unwrap_err()
+            .code,
+        ErrorCode::Unavailable
+    );
+
+    // 5. Recovery persist failure when recovering a Running record (non-root read-only dir) -> locked.
+    let dir_ro = tempdir().unwrap();
+    {
+        let mut c = OperationCoordinator::open(dir_ro.path());
+        let plan = c
+            .create_plan(&plan_params, rev1, None, impact.clone(), now)
+            .unwrap();
+        let commit = CommitParams {
+            actor_id: "op-lock".into(),
+            session_id: "sess-lock".into(),
+            plan_id: plan.plan_id,
+            idempotency_key: "idem-lock-1".into(),
+            expected_revision: Some(rev1.into()),
+            expected_digest: None,
+            confirm: true,
+        };
+        let _ = c.prepare_commit(&commit, rev1, None, now).unwrap();
+    }
+    // Make dir read-only (0500) so atomic recovery persist fails under non-root.
+    if unsafe { libc::geteuid() } != 0 {
+        std::fs::set_permissions(dir_ro.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        let c_ro = OperationCoordinator::open(dir_ro.path());
+        assert!(c_ro.is_locked());
+        assert_eq!(
+            c_ro.journal_status().reason.as_deref(),
+            Some("journal_recovery_persist_failed")
+        );
+        // Recovered in-memory op is still visible for safe read-only diagnostics!
+        let ops = c_ro.list_operations();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].state, OperationState::OutcomeUnknown);
+        std::fs::set_permissions(dir_ro.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
 }

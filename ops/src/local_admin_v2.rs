@@ -23,6 +23,9 @@ const MAX_PENDING_PLANS: usize = 64;
 const MAX_DELIVERY_SLOTS: usize = 32;
 const MAX_OPERATIONS_HISTORY: usize = 512;
 const OPERATIONS_FILE: &str = "v2-operations.json";
+const OPERATIONS_INIT_MARKER: &str = "v2-operations.initialized";
+const JOURNAL_SCHEMA_VERSION: u16 = 1;
+const MAX_JOURNAL_BYTES: u64 = 16 * 1024 * 1024;
 
 static ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -802,9 +805,63 @@ struct DeliverySlot {
     payload: DeliveryPayload,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+fn default_journal_schema_version() -> u16 {
+    JOURNAL_SCHEMA_VERSION
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PersistedOperations {
+    #[serde(default = "default_journal_schema_version")]
+    schema_version: u16,
     operations: Vec<OperationRecord>,
+}
+
+impl Default for PersistedOperations {
+    fn default() -> Self {
+        Self {
+            schema_version: JOURNAL_SCHEMA_VERSION,
+            operations: Vec::new(),
+        }
+    }
+}
+
+/// Sanitized health and write-lock diagnostics for the durable operation journal.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JournalStatus {
+    pub healthy: bool,
+    pub locked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_recovery_hint: Option<String>,
+}
+
+impl JournalStatus {
+    fn ok() -> Self {
+        Self {
+            healthy: true,
+            locked: false,
+            reason: None,
+            message: None,
+            cli_recovery_hint: None,
+        }
+    }
+
+    fn locked(reason: &str, message: impl Into<String>) -> Self {
+        Self {
+            healthy: false,
+            locked: true,
+            reason: Some(reason.to_owned()),
+            message: Some(message.into()),
+            cli_recovery_hint: Some(
+                "Inspect the instance state directory and live resources, archive any corrupt v2-operations.json, and run native product recovery before resuming mutations.".into(),
+            ),
+        }
+    }
 }
 
 /// Holds ephemeral plans, one-time delivery slots, and durable sanitized
@@ -815,6 +872,7 @@ pub struct OperationCoordinator {
     deliveries: BTreeMap<String, DeliverySlot>,
     operations: Vec<OperationRecord>,
     by_idempotency: BTreeMap<String, String>,
+    journal: JournalStatus,
 }
 
 pub struct CommitOutcome {
@@ -828,43 +886,259 @@ pub struct CommitOutcome {
 impl OperationCoordinator {
     pub fn open(root: &Path) -> Self {
         let path = root.join(OPERATIONS_FILE);
-        let mut persisted = fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<PersistedOperations>(&bytes).ok())
-            .unwrap_or_default();
-        let mut recovered = false;
-        let recovered_at = now_utc();
-        for op in &mut persisted.operations {
-            if op.state == OperationState::Running {
-                op.state = OperationState::OutcomeUnknown;
-                op.updated_at = recovered_at.clone();
-                op.has_delivery = false;
-                op.error = Some(ErrorBody::new(
-                    ErrorCode::OutcomeUnknown,
-                    "service stopped before commit outcome was recorded; inspect live state before retrying",
-                ));
-                recovered = true;
+        let marker = root.join(OPERATIONS_INIT_MARKER);
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {
+                // Existing journal path: fail closed on symlink, wrong permissions,
+                // unreadable file, oversized file, malformed JSON, or schema mismatch.
+                // Never overwrite or clear the existing file on failure.
+                let file = match private::open(&path) {
+                    Ok(f) => f,
+                    Err(_) => {
+                        return Self::locked_instance(
+                            root,
+                            Vec::new(),
+                            "journal_unreadable",
+                            "operation journal is unreadable or fails private ownership/mode checks; writes are locked and original file was preserved",
+                        );
+                    }
+                };
+                let len = match file.metadata() {
+                    Ok(m) => m.len(),
+                    Err(_) => {
+                        return Self::locked_instance(
+                            root,
+                            Vec::new(),
+                            "journal_unreadable",
+                            "operation journal metadata could not be inspected; writes are locked and original file was preserved",
+                        );
+                    }
+                };
+                if len > MAX_JOURNAL_BYTES {
+                    return Self::locked_instance(
+                        root,
+                        Vec::new(),
+                        "journal_corrupt",
+                        "operation journal exceeds maximum safe size; writes are locked and original file was preserved",
+                    );
+                }
+                let mut bytes = Vec::with_capacity(len as usize);
+                if file
+                    .take(MAX_JOURNAL_BYTES + 1)
+                    .read_to_end(&mut bytes)
+                    .is_err()
+                    || (bytes.len() as u64) > MAX_JOURNAL_BYTES
+                {
+                    return Self::locked_instance(
+                        root,
+                        Vec::new(),
+                        "journal_unreadable",
+                        "operation journal could not be read safely; writes are locked and original file was preserved",
+                    );
+                }
+                let mut persisted = match serde_json::from_slice::<PersistedOperations>(&bytes) {
+                    Ok(p) => p,
+                    Err(_) => {
+                        return Self::locked_instance(
+                            root,
+                            Vec::new(),
+                            "journal_corrupt",
+                            "operation journal is malformed or truncated; writes are locked and original file was preserved",
+                        );
+                    }
+                };
+                if persisted.schema_version != JOURNAL_SCHEMA_VERSION {
+                    return Self::locked_instance(
+                        root,
+                        Vec::new(),
+                        "journal_incompatible_schema",
+                        "operation journal schema version is incompatible with this binary; writes are locked and original file was preserved",
+                    );
+                }
+                let mut recovered = false;
+                let recovered_at = now_utc();
+                for op in &mut persisted.operations {
+                    if op.state == OperationState::Running {
+                        op.state = OperationState::OutcomeUnknown;
+                        op.updated_at = recovered_at.clone();
+                        op.has_delivery = false;
+                        op.error = Some(ErrorBody::new(
+                            ErrorCode::OutcomeUnknown,
+                            "service stopped before commit outcome was recorded; inspect live state before retrying",
+                        ));
+                        recovered = true;
+                    }
+                }
+                let mut by_idempotency = BTreeMap::new();
+                for op in &persisted.operations {
+                    by_idempotency.insert(op.idempotency_key.clone(), op.operation_id.clone());
+                }
+                let mut coord = Self {
+                    root: root.to_owned(),
+                    plans: BTreeMap::new(),
+                    deliveries: BTreeMap::new(),
+                    operations: persisted.operations,
+                    by_idempotency,
+                    journal: JournalStatus::ok(),
+                };
+                if recovered && coord.persist_slice(&coord.operations).is_err() {
+                    coord.journal = JournalStatus::locked(
+                        "journal_recovery_persist_failed",
+                        "recovered in-flight running operations could not be persisted to disk; writes are locked and original file was preserved",
+                    );
+                    return coord;
+                }
+                if fs::symlink_metadata(&marker).is_err()
+                    && private::atomic(&marker, b"schema_version=1\n", 0o600).is_err()
+                {
+                    coord.journal = JournalStatus::locked(
+                        "journal_init_failed",
+                        "operation journal initialization marker could not be persisted; writes are locked",
+                    );
+                }
+                coord
             }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // Only allow creating an empty journal when no initialization marker exists.
+                match fs::symlink_metadata(&marker) {
+                    Ok(_) => Self::locked_instance(
+                        root,
+                        Vec::new(),
+                        "journal_missing_after_init",
+                        "operation journal is missing on an already-initialized instance; writes are locked to prevent idempotency loss",
+                    ),
+                    Err(m_err) if m_err.kind() == std::io::ErrorKind::NotFound => {
+                        let mut coord = Self {
+                            root: root.to_owned(),
+                            plans: BTreeMap::new(),
+                            deliveries: BTreeMap::new(),
+                            operations: Vec::new(),
+                            by_idempotency: BTreeMap::new(),
+                            journal: JournalStatus::ok(),
+                        };
+                        if coord.persist_slice(&[]).is_err()
+                            || private::atomic(&marker, b"schema_version=1\n", 0o600).is_err()
+                        {
+                            coord.journal = JournalStatus::locked(
+                                "journal_init_failed",
+                                "initial operation journal could not be created durably; writes are locked",
+                            );
+                        }
+                        coord
+                    }
+                    Err(_) => Self::locked_instance(
+                        root,
+                        Vec::new(),
+                        "journal_unreadable",
+                        "operation journal initialization marker could not be inspected; writes are locked",
+                    ),
+                }
+            }
+            Err(_) => Self::locked_instance(
+                root,
+                Vec::new(),
+                "journal_unreadable",
+                "operation journal directory could not be inspected; writes are locked",
+            ),
         }
+    }
+
+    fn locked_instance(
+        root: &Path,
+        operations: Vec<OperationRecord>,
+        reason: &str,
+        message: &str,
+    ) -> Self {
         let mut by_idempotency = BTreeMap::new();
-        for op in &persisted.operations {
+        for op in &operations {
             by_idempotency.insert(op.idempotency_key.clone(), op.operation_id.clone());
         }
-        let coord = Self {
+        Self {
             root: root.to_owned(),
             plans: BTreeMap::new(),
             deliveries: BTreeMap::new(),
-            operations: persisted.operations,
+            operations,
             by_idempotency,
-        };
-        if recovered {
-            let _ = coord.persist_slice(&coord.operations);
+            journal: JournalStatus::locked(reason, message),
         }
-        coord
+    }
+
+    /// Returns sanitized journal health and write-lock diagnostics for read-only inspection.
+    pub fn journal_status(&self) -> JournalStatus {
+        self.journal.clone()
+    }
+
+    /// Returns true when the journal is fail-closed write-locked.
+    pub fn is_locked(&self) -> bool {
+        self.journal.locked
+    }
+
+    fn ensure_unlocked(&self) -> Result<(), ErrorBody> {
+        if self.journal.locked {
+            let reason = self.journal.reason.as_deref().unwrap_or("journal_locked");
+            return Err(ErrorBody::new(
+                ErrorCode::Unavailable,
+                format!(
+                    "operation journal is write-locked ({reason}); inspect diagnostics and run native CLI recovery before mutating state"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Bounded native CLI recovery helper (never exposed as a Local Admin v2 write action).
+    /// Archives any existing corrupt/incompatible journal file before initializing a clean empty journal.
+    pub fn recover_journal(
+        root: &Path,
+        archive_existing: bool,
+    ) -> Result<Option<PathBuf>, ErrorBody> {
+        let path = root.join(OPERATIONS_FILE);
+        let marker = root.join(OPERATIONS_INIT_MARKER);
+        let mut archived = None;
+        if fs::symlink_metadata(&path).is_ok() {
+            if archive_existing {
+                let ts = now_unix();
+                let backup = root.join(format!("{OPERATIONS_FILE}.corrupt.{ts}"));
+                fs::rename(&path, &backup).map_err(|_| {
+                    ErrorBody::new(
+                        ErrorCode::Unavailable,
+                        "failed to archive existing operation journal during native recovery",
+                    )
+                })?;
+                archived = Some(backup);
+            } else {
+                fs::remove_file(&path).map_err(|_| {
+                    ErrorBody::new(
+                        ErrorCode::Unavailable,
+                        "failed to remove corrupt operation journal during native recovery",
+                    )
+                })?;
+            }
+        }
+        let data = serde_json::to_vec_pretty(&PersistedOperations::default()).map_err(|_| {
+            ErrorBody::new(
+                ErrorCode::Unavailable,
+                "failed to encode fresh operation journal",
+            )
+        })?;
+        private::atomic(&path, &data, 0o600).map_err(|_| {
+            ErrorBody::new(
+                ErrorCode::Unavailable,
+                "failed to write fresh operation journal",
+            )
+        })?;
+        private::atomic(&marker, b"schema_version=1\n", 0o600).map_err(|_| {
+            ErrorBody::new(
+                ErrorCode::Unavailable,
+                "failed to write operation journal initialization marker",
+            )
+        })?;
+        Ok(archived)
     }
 
     fn persist_slice(&self, operations: &[OperationRecord]) -> Result<(), ErrorBody> {
         let data = serde_json::to_vec_pretty(&PersistedOperations {
+            schema_version: JOURNAL_SCHEMA_VERSION,
             operations: operations.to_vec(),
         })
         .map_err(|_| {
@@ -897,6 +1171,7 @@ impl OperationCoordinator {
         impact: PlanImpact,
         now_unix: i64,
     ) -> Result<PlanResult, ErrorBody> {
+        self.ensure_unlocked()?;
         params.validate()?;
         self.prune(now_unix);
         if let Some(req_rev) = &params.if_revision
@@ -980,6 +1255,7 @@ impl OperationCoordinator {
         current_digest: Option<&str>,
         now_unix: i64,
     ) -> Result<CommitReady, ErrorBody> {
+        self.ensure_unlocked()?;
         if !valid_id(&params.actor_id, 64)
             || !valid_id(&params.session_id, 64)
             || !valid_id(&params.plan_id, 64)
@@ -1214,6 +1490,10 @@ impl OperationCoordinator {
             }
             self.rebuild_idempotency_index();
             self.deliveries.remove(&ticket.operation_id);
+            self.journal = JournalStatus::locked(
+                "journal_persist_failed",
+                "commit executed but final operation journal could not be persisted; writes are locked until inspected and recovered",
+            );
             return Err(unknown_err);
         }
         self.operations = next_ops;
