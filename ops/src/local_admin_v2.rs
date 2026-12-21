@@ -564,6 +564,16 @@ impl ResponseEnvelope {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct PilotPairingCapabilities {
+    pub status: String,
+    pub spec_version: u16,
+    pub uri_scheme: String,
+    pub max_bytes: usize,
+    pub ttl_secs: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DeliveryCapabilities {
     pub api_version: u16,
     pub default_mode: String,
@@ -575,6 +585,18 @@ pub struct DeliveryCapabilities {
     pub supports_import: bool,
     pub supports_mode_change: bool,
     pub supports_managed_export: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supported_clients: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pilot_pairing: Option<PilotPairingCapabilities>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoutingTraceCapabilities {
+    pub api_version: u16,
+    pub supports_overrides: bool,
+    pub supports_step_trace: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -592,6 +614,8 @@ pub struct CapabilitiesResult {
     pub permissions: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<DeliveryCapabilities>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_trace: Option<RoutingTraceCapabilities>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -686,6 +710,8 @@ pub struct RulesExplainParams {
     pub policy: Option<String>,
     #[serde(default)]
     pub subscription_id: Option<String>,
+    #[serde(default)]
+    pub overrides: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
