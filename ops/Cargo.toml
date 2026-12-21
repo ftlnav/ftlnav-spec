@@ -25,7 +25,7 @@ sha2 = "0.10"
 subtle = "2"
 tar = "0.4"
 tempfile = "3"
-terminal-ui-cliclack = { git = "https://github.com/JerrySkywalker/terminal-ui-contract.git", rev = "4cfb98f9048e9e9d3bb926370074c7a6d8a179df" }
+terminal-ui-cliclack = { git = "https://github.com/JerrySkywalker/terminal-ui-contract.git", rev = "61fc564fd4dda3974132a0370df7a902460d7434" }
 time = "0.3"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "signal", "time"] }
 toml = "0.9"

@@ -15,12 +15,13 @@ use std::{
 };
 use terminal_ui_cliclack::{
     Choice, ColorLevel, LocaleInputs, LocaleSource, PromptOutcome, PromptSession, PromptTheme,
-    resolve_locale,
+    RailMode, resolve_locale,
 };
 
-pub use terminal_ui_cliclack::Locale;
+pub use terminal_ui_cliclack::{Locale, RailMode as TerminalRailMode};
 
 static LANGUAGE: AtomicU8 = AtomicU8::new(0);
+static RAIL_MODE: AtomicU8 = AtomicU8::new(0);
 static HANDLES_INTERRUPT: AtomicBool = AtomicBool::new(false);
 static DNS_OPERATION: AtomicBool = AtomicBool::new(false);
 static CANCEL_PENDING: AtomicBool = AtomicBool::new(false);
@@ -119,6 +120,8 @@ fn chinese_help(mut command: clap::Command) -> clap::Command {
 #[derive(Deserialize)]
 struct Preferences {
     language: String,
+    #[serde(default)]
+    rail: Option<String>,
 }
 
 pub fn interactive() -> bool {
@@ -142,6 +145,30 @@ fn set_locale(value: Locale) {
     LANGUAGE.store(u8::from(value == Locale::ZhCn), Ordering::Relaxed);
 }
 
+pub fn rail_mode() -> RailMode {
+    match RAIL_MODE.load(Ordering::Relaxed) {
+        1 => RailMode::Off,
+        2 => RailMode::OuterOnly,
+        3 => RailMode::InnerOnly,
+        _ => RailMode::On,
+    }
+}
+
+fn set_rail_mode(value: RailMode) {
+    let code = match value {
+        RailMode::On => 0,
+        RailMode::Off => 1,
+        RailMode::OuterOnly => 2,
+        RailMode::InnerOnly => 3,
+    };
+    RAIL_MODE.store(code, Ordering::Relaxed);
+}
+
+fn check_rail(value: &str) -> Result<RailMode> {
+    RailMode::parse(value)
+        .context("choose on, off, outer-only or inner-only for the FTL Nav rail mode")
+}
+
 fn os_locale() -> Option<String> {
     ["LC_ALL", "LC_MESSAGES", "LANG"]
         .into_iter()
@@ -152,7 +179,7 @@ fn os_locale() -> Option<String> {
         })
 }
 
-fn preference() -> Result<Option<String>> {
+fn read_preferences() -> Result<Option<(String, Option<RailMode>)>> {
     let Ok(directory) = instance::config_home() else {
         return Ok(None);
     };
@@ -164,21 +191,35 @@ fn preference() -> Result<Option<String>> {
     let settings: Preferences = toml::from_str(&text)
         .map_err(|_| anyhow::anyhow!("invalid FTL Nav language preference"))?;
     check_locale(&settings.language)?;
-    Ok(Some(settings.language))
+    let rail = match settings.rail.as_deref() {
+        Some(raw) => Some(check_rail(raw)?),
+        None => None,
+    };
+    Ok(Some((settings.language, rail)))
 }
 
 fn check_locale(value: &str) -> Result<Locale> {
     Locale::parse(value).context("choose en-US or zh-CN for the FTL Nav language")
 }
 
-/// Select language once per interactive command. Explicit switches never become defaults.
+/// Select language and rail mode once per interactive command. Explicit switches never become defaults.
 pub fn initialize(cli: Option<&str>, ask: bool) -> Result<bool> {
     let environment = env::var("FTLNAV_LANG").ok();
     if let Some(explicit) = cli.or(environment.as_deref()) {
         check_locale(explicit)?;
     }
+    let stored_prefs = read_preferences()?;
+    let rail_env = env::var("FTLNAV_RAIL").ok();
+    let resolved_rail = if let Some(raw) = rail_env.as_deref() {
+        check_rail(raw)?
+    } else if let Some((_, Some(saved_rail))) = &stored_prefs {
+        *saved_rail
+    } else {
+        RailMode::On
+    };
+    set_rail_mode(resolved_rail);
     let stored = if cli.is_none() && environment.is_none() {
-        preference()?
+        stored_prefs.map(|(lang, _)| lang)
     } else {
         None
     };
@@ -230,7 +271,7 @@ fn choose_language() -> Result<Option<Locale>> {
     submitted(session(locale())?.select("Language / 语言", &choices, &locale()))
 }
 
-fn store_language(value: Locale) -> Result<()> {
+fn store_preferences(language: Locale, rail: Option<RailMode>) -> Result<()> {
     let directory = instance::config_home()?;
     fs::create_dir_all(&directory)?;
     let metadata = fs::symlink_metadata(&directory)?;
@@ -239,13 +280,64 @@ fn store_language(value: Locale) -> Result<()> {
         metadata.is_dir() && metadata.uid() == uid && metadata.mode() & 0o022 == 0,
         "FTL Nav configuration must be in an owned, non-writable-by-others directory"
     );
-    private::atomic(
-        &directory.join("preferences.toml"),
-        format!("language = \"{}\"\n", value.as_str()).as_bytes(),
-        0o600,
-    )?;
-    set_locale(value);
+    let mut body = format!("language = \"{}\"\n", language.as_str());
+    if let Some(mode) = rail {
+        body.push_str(&format!("rail = \"{}\"\n", mode.as_str()));
+    }
+    private::atomic(&directory.join("preferences.toml"), body.as_bytes(), 0o600)?;
+    set_locale(language);
+    if let Some(mode) = rail {
+        set_rail_mode(mode);
+    }
     Ok(())
+}
+
+fn store_language(value: Locale) -> Result<()> {
+    let existing_rail = read_preferences()?.and_then(|(_, r)| r);
+    store_preferences(value, existing_rail)
+}
+
+pub fn change_rail(value: Option<&str>, prompt: bool) -> Result<Option<Value>> {
+    let chosen = if let Some(value) = value {
+        Some(check_rail(value)?)
+    } else {
+        ensure!(
+            prompt,
+            "specify on, off, outer-only or inner-only without an interactive terminal"
+        );
+        let choices = [
+            Choice::new(RailMode::On, translate(locale(), "All rails (on)", "全部显示 (on)"), "on"),
+            Choice::new(RailMode::Off, translate(locale(), "No rails (off)", "全部隐藏 (off)"), "off"),
+            Choice::new(
+                RailMode::OuterOnly,
+                translate(locale(), "Outer rail only (outer-only)", "仅外侧边线 (outer-only)"),
+                "outer-only",
+            ),
+            Choice::new(
+                RailMode::InnerOnly,
+                translate(locale(), "Inner rail only (inner-only)", "仅内侧边线 (inner-only)"),
+                "inner-only",
+            ),
+        ];
+        submitted(session(locale())?.select(
+            translate(locale(), "Side rail", "侧边线显示"),
+            &choices,
+            &rail_mode(),
+        ))?
+    };
+    chosen
+        .map(|value| {
+            let lang = read_preferences()?
+                .and_then(|(l, _)| Locale::parse(&l))
+                .unwrap_or_else(locale);
+            store_preferences(lang, Some(value))?;
+            Ok(serde_json::json!({
+                "rail": value.as_str(),
+                "show_outer": value.show_outer(),
+                "show_inner": value.show_inner(),
+            }))
+        })
+        .transpose()
 }
 
 pub fn translate<'a>(locale: Locale, en: &'a str, zh: &'a str) -> &'a str {
@@ -261,10 +353,13 @@ pub fn text(label: &str) -> &str {
 }
 
 pub fn session(locale: Locale) -> Result<PromptSession> {
-    Ok(PromptSession::new(PromptTheme {
-        locale,
-        color_level: ColorLevel::Ansi16,
-    })?)
+    Ok(PromptSession::with_rail(
+        PromptTheme {
+            locale,
+            color_level: ColorLevel::Ansi16,
+        },
+        rail_mode(),
+    )?)
 }
 
 pub fn submitted<T>(outcome: PromptOutcome<T>) -> Result<Option<T>> {
