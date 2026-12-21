@@ -116,6 +116,16 @@ pub enum Method {
     TelemetrySeries,
     #[serde(rename = "telemetry.events")]
     TelemetryEvents,
+    #[serde(rename = "telemetry.live_flows")]
+    TelemetryLiveFlows,
+    #[serde(rename = "telemetry.live_flows.touch_lease")]
+    TelemetryLiveFlowsTouchLease,
+    #[serde(rename = "telemetry.live_flows.stop_lease")]
+    TelemetryLiveFlowsStopLease,
+    #[serde(rename = "telemetry.live_flows.clear")]
+    TelemetryLiveFlowsClear,
+    #[serde(rename = "telemetry.live_flows.configure")]
+    TelemetryLiveFlowsConfigure,
     #[serde(rename = "subscription.delivery.reveal")]
     SubscriptionDeliveryReveal,
     #[serde(rename = "subscription.delivery.export")]
@@ -158,6 +168,11 @@ impl Method {
             Self::TelemetrySnapshot => "telemetry.snapshot",
             Self::TelemetrySeries => "telemetry.series",
             Self::TelemetryEvents => "telemetry.events",
+            Self::TelemetryLiveFlows => "telemetry.live_flows",
+            Self::TelemetryLiveFlowsTouchLease => "telemetry.live_flows.touch_lease",
+            Self::TelemetryLiveFlowsStopLease => "telemetry.live_flows.stop_lease",
+            Self::TelemetryLiveFlowsClear => "telemetry.live_flows.clear",
+            Self::TelemetryLiveFlowsConfigure => "telemetry.live_flows.configure",
             Self::SubscriptionDeliveryReveal => "subscription.delivery.reveal",
             Self::SubscriptionDeliveryExport => "subscription.delivery.export",
         }
@@ -599,6 +614,148 @@ pub struct RoutingTraceCapabilities {
     pub supports_step_trace: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveFlowMode {
+    Off,
+    #[default]
+    OnDemand,
+    AlwaysOn,
+}
+
+impl LiveFlowMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::OnDemand => "on_demand",
+            Self::AlwaysOn => "always_on",
+        }
+    }
+}
+
+pub const DEFAULT_LIVE_FLOW_BUFFER_EVENTS: usize = 500;
+pub const MAX_LIVE_FLOW_BUFFER_BYTES: usize = 512 * 1024;
+pub const DEFAULT_LIVE_FLOW_GRACE_SECS: u64 = 300;
+pub const MIN_LIVE_FLOW_GRACE_SECS: u64 = 60;
+pub const MAX_LIVE_FLOW_GRACE_SECS: u64 = 1800;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveFlowCapabilities {
+    pub api_version: u16,
+    pub supported: bool,
+    pub modes: Vec<String>,
+    pub max_buffer_events: usize,
+    pub max_buffer_bytes: usize,
+    pub default_grace_secs: u64,
+    pub min_grace_secs: u64,
+    pub max_grace_secs: u64,
+    pub protocols: Vec<String>,
+    pub in_memory_only: bool,
+    pub includes_direct_traffic: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveFlowEvent {
+    pub seq: u64,
+    pub observed_at: String,
+    pub endpoint_id: String,
+    pub protocol: String,
+    pub network: String,
+    pub target_host: String,
+    pub target_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization_id: Option<String>,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveFlowAuthOnline {
+    pub authorization_id: String,
+    pub protocol: String,
+    pub endpoint_id: String,
+    pub online_count: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveFlowSnapshot {
+    pub mode: LiveFlowMode,
+    pub capturing: bool,
+    pub grace_secs: u64,
+    pub clear_on_idle: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_expires_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_remaining_secs: Option<u64>,
+    pub latest_seq: u64,
+    pub dropped_events: u64,
+    pub buffered_events: usize,
+    pub max_buffer_events: usize,
+    pub includes_direct_traffic: bool,
+    pub online_by_auth: Vec<LiveFlowAuthOnline>,
+    pub items: Vec<LiveFlowEvent>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveFlowQueryParams {
+    #[serde(default)]
+    pub since_seq: Option<u64>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub protocol: Option<String>,
+    #[serde(default)]
+    pub endpoint_id: Option<String>,
+    #[serde(default)]
+    pub authorization_id: Option<String>,
+    #[serde(default)]
+    pub network: Option<String>,
+    #[serde(default)]
+    pub query: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveFlowTouchLeaseParams {
+    #[serde(default)]
+    pub ttl_secs: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveFlowStopLeaseParams {
+    #[serde(default)]
+    pub clear: Option<bool>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveFlowConfigureParams {
+    pub mode: LiveFlowMode,
+    #[serde(default)]
+    pub grace_secs: Option<u64>,
+    #[serde(default)]
+    pub clear_on_idle: Option<bool>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientRoutingCapabilities {
+    pub api_version: u16,
+    pub supported_routing_modes: Vec<String>,
+    pub default_routing_mode: String,
+    pub supported_group_naming_presets: Vec<String>,
+    pub default_group_naming_preset: String,
+    pub logical_slots: Vec<String>,
+    pub supports_simulated_group_selection: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CapabilitiesResult {
@@ -616,6 +773,10 @@ pub struct CapabilitiesResult {
     pub delivery: Option<DeliveryCapabilities>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routing_trace: Option<RoutingTraceCapabilities>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_flows: Option<LiveFlowCapabilities>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_routing: Option<ClientRoutingCapabilities>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -712,6 +873,8 @@ pub struct RulesExplainParams {
     pub subscription_id: Option<String>,
     #[serde(default)]
     pub overrides: Vec<String>,
+    #[serde(default)]
+    pub group_selection: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2203,5 +2366,64 @@ pub fn sanitize_message(raw: &str) -> String {
         "operation failed".into()
     } else {
         cleaned
+    }
+}
+
+#[cfg(test)]
+mod tests_008d {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn live_flows_and_client_routing_methods_and_caps_are_backward_compatible() {
+        let method: Method = serde_json::from_str("\"telemetry.live_flows\"").unwrap();
+        assert_eq!(method, Method::TelemetryLiveFlows);
+        assert_eq!(method.as_str(), "telemetry.live_flows");
+        assert_eq!(
+            Method::TelemetryLiveFlowsTouchLease.as_str(),
+            "telemetry.live_flows.touch_lease"
+        );
+        assert_eq!(
+            Method::TelemetryLiveFlowsConfigure.as_str(),
+            "telemetry.live_flows.configure"
+        );
+
+        let legacy_caps: CapabilitiesResult = serde_json::from_value(json!({
+            "api_versions": [1, 2],
+            "schema_version": 1,
+            "product": "outpost",
+            "instance_id": "00000000-0000-0000-0000-000000000001",
+            "name": "legacy-o1",
+            "product_version": "0.1.0-rc.11",
+            "read_methods": ["capabilities", "status"],
+            "write_actions": [],
+            "controlled_cli_only": [],
+            "permissions": ["read"]
+        }))
+        .unwrap();
+        assert!(legacy_caps.live_flows.is_none());
+        assert!(legacy_caps.client_routing.is_none());
+
+        let legacy_explain: RulesExplainParams = serde_json::from_value(json!({
+            "target": "example.org",
+            "policy": "cn-whitelist-v1"
+        }))
+        .unwrap();
+        assert!(legacy_explain.group_selection.is_none());
+
+        let sim_explain: RulesExplainParams = serde_json::from_value(json!({
+            "target": "example.org",
+            "policy": "cn-whitelist-v1",
+            "group_selection": { "final": "DIRECT", "gfw": "PROXY", "cn": "DIRECT" }
+        }))
+        .unwrap();
+        assert_eq!(
+            sim_explain
+                .group_selection
+                .unwrap()
+                .get("final")
+                .map(String::as_str),
+            Some("DIRECT")
+        );
     }
 }
