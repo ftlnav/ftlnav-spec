@@ -1304,8 +1304,9 @@ impl TelemetryStore {
             .unwrap_or(MAX_QUERY_POINTS)
             .clamp(1, MAX_QUERY_POINTS);
 
-        // Map bucket_ts -> (upload_bytes, download_bytes, peak_up_bps, peak_down_bps, has_gap, obs_count)
-        let mut timeline: BTreeMap<i64, (u64, u64, f64, f64, bool, u32)> = BTreeMap::new();
+        // Map bucket_ts -> (upload_bytes, download_bytes, peak_up_bps, peak_down_bps, has_gap, obs_count, expected_obs)
+        type TimelineRow = (u64, u64, f64, f64, bool, u32, u32);
+        let mut timeline: BTreeMap<i64, TimelineRow> = BTreeMap::new();
 
         if res == TelemetryResolution::Raw5s {
             for (k, ring) in &self.raw_ring {
@@ -1339,7 +1340,8 @@ impl TelemetryStore {
                         continue;
                     }
                     let bts = align_bucket(pt.ts, TelemetryResolution::Raw5s);
-                    let entry = timeline.entry(bts).or_insert((0, 0, 0.0, 0.0, false, 0));
+                    let entry = timeline.entry(bts).or_insert((0, 0, 0.0, 0.0, false, 0, 0));
+                    entry.6 += 1;
                     if pt.gap || pt.delta_bytes.is_none() {
                         entry.4 = true;
                     } else {
@@ -1363,7 +1365,7 @@ impl TelemetryStore {
             let tier = res.as_str();
             let mut stmt = self.conn.prepare(
                 "SELECT outpost_instance_id, endpoint_id, protocol, authorization_id, direction, bucket_ts,
-                        delta_bytes, peak_rate_bps, samples_observed, gap_count
+                        delta_bytes, peak_rate_bps, samples_observed, samples_expected, gap_count
                  FROM telemetry_buckets
                  WHERE tier = ?1 AND bucket_ts >= ?2 AND bucket_ts <= ?3
                  ORDER BY bucket_ts ASC",
@@ -1380,10 +1382,23 @@ impl TelemetryStore {
                     r.get::<_, f64>(7)?,
                     r.get::<_, u32>(8)?,
                     r.get::<_, u32>(9)?,
+                    r.get::<_, u32>(10)?,
                 ))
             })?;
             for r in rows {
-                let (outpost_id, ep_id, proto, authz_id, dir_s, bts, bytes, peak, obs, gaps) = r?;
+                let (
+                    outpost_id,
+                    ep_id,
+                    proto,
+                    authz_id,
+                    dir_s,
+                    bts,
+                    bytes,
+                    peak,
+                    obs,
+                    exp_obs,
+                    gaps,
+                ) = r?;
                 if let Some(op) = &query.outpost_instance_id
                     && &outpost_id != op
                 {
@@ -1409,7 +1424,7 @@ impl TelemetryStore {
                 {
                     continue;
                 }
-                let entry = timeline.entry(bts).or_insert((0, 0, 0.0, 0.0, false, 0));
+                let entry = timeline.entry(bts).or_insert((0, 0, 0.0, 0.0, false, 0, 0));
                 if gaps > 0 {
                     entry.4 = true;
                 }
@@ -1424,6 +1439,7 @@ impl TelemetryStore {
                     }
                 }
                 entry.5 += obs;
+                entry.6 += exp_obs.max(obs);
             }
         }
 
@@ -1433,42 +1449,156 @@ impl TelemetryStore {
         let expected_buckets =
             (((aligned_to - aligned_from).max(0) / source_step) + 1).max(1) as usize;
         let measured_buckets = timeline.values().filter(|v| v.5 > 0).count();
+        let missing_buckets = expected_buckets.saturating_sub(measured_buckets);
         let coverage = (measured_buckets as f64 / expected_buckets as f64).min(1.0);
         let points_before_downsample = timeline.len();
 
-        // Full-window bounded downsampling when raw buckets exceed `max_points`:
-        // preserves entire [from_ts, to_ts] range, exact byte totals, peak rates, and gaps.
+        // Compute explicit missing intervals across [aligned_from, aligned_to] so
+        // callers never mistake silent outage/offline gaps for continuous zero traffic.
+        let mut missing_intervals: Vec<Value> = Vec::new();
+        {
+            let mut cursor = aligned_from;
+            for (&bts, row) in &timeline {
+                if row.5 == 0 || bts < aligned_from || bts > aligned_to {
+                    continue;
+                }
+                if bts > cursor {
+                    let gap_end = bts - source_step;
+                    let mb = (((gap_end - cursor) / source_step) + 1).max(1) as usize;
+                    missing_intervals.push(json!({
+                        "from_ts": cursor,
+                        "to_ts": gap_end,
+                        "from_at": utc_rfc3339(cursor),
+                        "to_at": utc_rfc3339(gap_end),
+                        "missing_buckets": mb,
+                    }));
+                }
+                cursor = bts + source_step;
+            }
+            if cursor <= aligned_to {
+                let mb = (((aligned_to - cursor) / source_step) + 1).max(1) as usize;
+                missing_intervals.push(json!({
+                    "from_ts": cursor,
+                    "to_ts": aligned_to,
+                    "from_at": utc_rfc3339(cursor),
+                    "to_at": utc_rfc3339(aligned_to),
+                    "missing_buckets": mb,
+                }));
+            }
+        }
+
+        let missing_sentinel = |ts: i64| -> Value {
+            json!({
+                "ts": ts,
+                "at": utc_rfc3339(ts),
+                "upload_bytes": Value::Null,
+                "download_bytes": Value::Null,
+                "upload_bps": Value::Null,
+                "download_bps": Value::Null,
+                "peak_upload_bps": Value::Null,
+                "peak_download_bps": Value::Null,
+                "gap": true,
+                "quality": "missing",
+                "observed_fraction": 0.0,
+            })
+        };
+
+        let mut raw_interior_gaps = 0usize;
+        {
+            let mut prev_k: Option<i64> = None;
+            for &k in timeline.keys() {
+                if let Some(p) = prev_k
+                    && k - p > source_step
+                {
+                    raw_interior_gaps += 1;
+                }
+                prev_k = Some(k);
+            }
+        }
+
+        // Full-window bounded downsampling when raw buckets + interior gap-breakers
+        // exceed `max_points`: preserves entire [from_ts, to_ts] range, exact byte
+        // totals, peak rates, explicit missing gap-breakers, and partial coverage.
         let (downsampled, effective_bucket_secs, points): (bool, i64, Vec<Value>) =
-            if points_before_downsample > max_points {
-                let group_factor = (expected_buckets.div_ceil(max_points) as i64)
+            if points_before_downsample > max_points
+                || (points_before_downsample + raw_interior_gaps > max_points && max_points >= 2)
+            {
+                let mut group_factor = (expected_buckets.div_ceil(max_points) as i64)
                     .max(points_before_downsample.div_ceil(max_points) as i64)
                     .max(2);
-                let eff_step = source_step * group_factor;
-                let eff_step_f = eff_step as f64;
-                // super_ts -> (up_bytes, down_bytes, peak_up_bps, peak_down_bps, has_gap, obs_sum, measured_sub_count)
-                type GroupedRow = (u64, u64, f64, f64, bool, u32, u32);
-                let mut grouped: BTreeMap<i64, GroupedRow> = BTreeMap::new();
-                for (bts, (u_b, d_b, p_u, p_d, gap, obs)) in timeline {
-                    let sb_ts = aligned_from + ((bts - aligned_from).max(0) / eff_step) * eff_step;
-                    let e = grouped
-                        .entry(sb_ts)
-                        .or_insert((0, 0, 0.0, 0.0, false, 0, 0));
-                    e.0 += u_b;
-                    e.1 += d_b;
-                    e.2 = e.2.max(p_u);
-                    e.3 = e.3.max(p_d);
-                    if gap {
-                        e.4 = true;
+                // super_ts -> (up_bytes, down_bytes, peak_up_bps, peak_down_bps, has_gap, obs_sum, exp_obs_sum, measured_sub_count)
+                type GroupedRow = (u64, u64, f64, f64, bool, u32, u32, u32);
+                let build_grouped = |gf: i64| -> (i64, BTreeMap<i64, GroupedRow>, usize) {
+                    let eff_step = source_step * gf;
+                    let mut grouped: BTreeMap<i64, GroupedRow> = BTreeMap::new();
+                    for (&bts, &(u_b, d_b, p_u, p_d, gap, obs, exp_obs)) in &timeline {
+                        let sb_ts =
+                            aligned_from + ((bts - aligned_from).max(0) / eff_step) * eff_step;
+                        let e = grouped
+                            .entry(sb_ts)
+                            .or_insert((0, 0, 0.0, 0.0, false, 0, 0, 0));
+                        e.0 += u_b;
+                        e.1 += d_b;
+                        e.2 = e.2.max(p_u);
+                        e.3 = e.3.max(p_d);
+                        if gap {
+                            e.4 = true;
+                        }
+                        e.5 += obs;
+                        e.6 += exp_obs;
+                        if obs > 0 {
+                            e.7 += 1;
+                        }
                     }
-                    e.5 += obs;
-                    if obs > 0 {
-                        e.6 += 1;
+                    let mut gaps = 0usize;
+                    let mut prev_sb: Option<i64> = None;
+                    for &sb in grouped.keys() {
+                        if let Some(p) = prev_sb
+                            && sb - p > eff_step
+                        {
+                            gaps += 1;
+                        }
+                        prev_sb = Some(sb);
                     }
+                    (eff_step, grouped, gaps)
+                };
+
+                let (mut eff_step, mut grouped, mut interior_gaps) = build_grouped(group_factor);
+                while grouped.len() + interior_gaps > max_points
+                    && (group_factor as usize) < expected_buckets
+                {
+                    group_factor += 1;
+                    let rebuilt = build_grouped(group_factor);
+                    eff_step = rebuilt.0;
+                    grouped = rebuilt.1;
+                    interior_gaps = rebuilt.2;
                 }
-                let mut out: Vec<Value> = Vec::with_capacity(grouped.len());
-                for (sb_ts, (u_b, d_b, p_u, p_d, gap, obs, sub_measured)) in grouped {
+
+                let eff_step_f = eff_step as f64;
+                let mut out: Vec<Value> = Vec::with_capacity(grouped.len() + interior_gaps);
+                let mut prev_sb: Option<i64> = None;
+                for (sb_ts, (u_b, d_b, p_u, p_d, gap, obs, exp_obs, sub_measured)) in grouped {
+                    if let Some(p) = prev_sb
+                        && sb_ts - p > eff_step
+                        && out.len() + 1 < max_points
+                    {
+                        out.push(missing_sentinel(p + eff_step));
+                    }
                     let measured = obs > 0;
-                    let partial = gap || (sub_measured as i64) < group_factor;
+                    let sample_incomplete = exp_obs > 0 && obs < exp_obs;
+                    let partial = measured
+                        && (gap || (sub_measured as i64) < group_factor || sample_incomplete);
+                    let observed_fraction = if !measured {
+                        0.0
+                    } else {
+                        let sub_frac = (sub_measured as f64 / group_factor as f64).min(1.0);
+                        let sample_frac = if exp_obs > 0 {
+                            (obs as f64 / exp_obs as f64).min(1.0)
+                        } else {
+                            1.0
+                        };
+                        ((sub_frac * sample_frac) * 1000.0).round() / 1000.0
+                    };
                     let avg_u = u_b as f64 / eff_step_f;
                     let avg_d = d_b as f64 / eff_step_f;
                     out.push(json!({
@@ -1480,33 +1610,55 @@ impl TelemetryStore {
                         "download_bps": if measured { Some((avg_d * 100.0).round() / 100.0) } else { None },
                         "peak_upload_bps": if measured { Some((p_u.max(avg_u) * 100.0).round() / 100.0) } else { None },
                         "peak_download_bps": if measured { Some((p_d.max(avg_d) * 100.0).round() / 100.0) } else { None },
-                        "gap": partial,
+                        "gap": !measured || partial,
                         "quality": if !measured { "missing" } else if partial { "partial" } else { "measured" },
+                        "observed_fraction": observed_fraction,
+                        "observed_sub_buckets": sub_measured,
+                        "expected_sub_buckets": group_factor,
                     }));
+                    prev_sb = Some(sb_ts);
                 }
                 (true, eff_step, out)
             } else {
                 let step_f = source_step as f64;
-                let out: Vec<Value> = timeline
-                    .into_iter()
-                    .map(|(bts, (u_b, d_b, p_u, p_d, gap, obs))| {
-                        let measured = obs > 0;
-                        let avg_u = u_b as f64 / step_f;
-                        let avg_d = d_b as f64 / step_f;
-                        json!({
-                            "ts": bts,
-                            "at": utc_rfc3339(bts),
-                            "upload_bytes": if measured { Some(u_b) } else { None },
-                            "download_bytes": if measured { Some(d_b) } else { None },
-                            "upload_bps": if measured { Some((avg_u * 100.0).round() / 100.0) } else { None },
-                            "download_bps": if measured { Some((avg_d * 100.0).round() / 100.0) } else { None },
-                            "peak_upload_bps": if measured { Some((p_u.max(avg_u) * 100.0).round() / 100.0) } else { None },
-                            "peak_download_bps": if measured { Some((p_d.max(avg_d) * 100.0).round() / 100.0) } else { None },
-                            "gap": gap,
-                            "quality": if !measured { "missing" } else if gap { "partial" } else { "measured" },
-                        })
-                    })
-                    .collect();
+                let mut out: Vec<Value> = Vec::with_capacity(timeline.len() + raw_interior_gaps);
+                let mut prev_ts: Option<i64> = None;
+                for (bts, (u_b, d_b, p_u, p_d, gap, obs, exp_obs)) in timeline {
+                    if let Some(p) = prev_ts
+                        && bts - p > source_step
+                        && out.len() + 1 < max_points
+                    {
+                        out.push(missing_sentinel(p + source_step));
+                    }
+                    let measured = obs > 0;
+                    let sample_incomplete = exp_obs > 0 && obs < exp_obs;
+                    let partial = measured && (gap || sample_incomplete);
+                    let observed_fraction = if !measured {
+                        0.0
+                    } else if exp_obs > 0 {
+                        ((obs as f64 / exp_obs as f64).min(1.0) * 1000.0).round() / 1000.0
+                    } else if gap {
+                        0.5
+                    } else {
+                        1.0
+                    };
+                    let avg_u = u_b as f64 / step_f;
+                    let avg_d = d_b as f64 / step_f;
+                    out.push(json!({
+                        "ts": bts,
+                        "at": utc_rfc3339(bts),
+                        "upload_bytes": if measured { Some(u_b) } else { None },
+                        "download_bytes": if measured { Some(d_b) } else { None },
+                        "upload_bps": if measured { Some((avg_u * 100.0).round() / 100.0) } else { None },
+                        "download_bps": if measured { Some((avg_d * 100.0).round() / 100.0) } else { None },
+                        "peak_upload_bps": if measured { Some((p_u.max(avg_u) * 100.0).round() / 100.0) } else { None },
+                        "peak_download_bps": if measured { Some((p_d.max(avg_d) * 100.0).round() / 100.0) } else { None },
+                        "gap": !measured || partial,
+                        "quality": if !measured { "missing" } else if partial { "partial" } else { "measured" },
+                        "observed_fraction": observed_fraction,
+                    }));
+                    prev_ts = Some(bts);
+                }
                 (false, source_step, out)
             };
 
@@ -1526,6 +1678,9 @@ impl TelemetryStore {
             "points_returned": points.len(),
             "measured_buckets": measured_buckets,
             "expected_buckets": expected_buckets,
+            "missing_buckets": missing_buckets,
+            "missing_intervals_count": missing_intervals.len(),
+            "missing_intervals": missing_intervals,
             "first_point_ts": first_point_ts,
             "last_point_ts": last_point_ts,
             "coverage": (coverage * 1000.0).round() / 1000.0,
@@ -1812,5 +1967,116 @@ mod tests {
         assert_eq!(beta["download_bytes_24h"].as_u64().unwrap(), 300_000);
         assert_eq!(alpha["download_bps"].as_f64().unwrap(), 2_000.0);
         assert_eq!(beta["download_bps"].as_f64().unwrap(), 6_000.0);
+    }
+
+    #[test]
+    fn r03_explicit_missing_intervals_gap_breakers_partial_vs_zero() {
+        let dir = tempdir().unwrap();
+        let mut store = TelemetryStore::open(dir.path(), DEFAULT_MAX_STORAGE_BYTES).unwrap();
+        let start_ts = 1_760_200_020i64; // aligned to 60s (1760200020 % 60 == 0)
+        assert_eq!(start_ts % 60, 0);
+
+        // Build a 120-minute window:
+        // - m=0..20: full measured traffic (6000 B/min)
+        // - m=20..25: true measured ZERO traffic (0 B/min, 12/12 samples)
+        // - m=25..30: PARTIAL bucket (6/12 samples, 3000 B/min, gap_count=1 -> MUST keep real value!)
+        // - m=30..90: 60-minute COMPLETE OUTAGE GAP (no rows -> MUST emit missing_interval + null sentinel!)
+        // - m=90..120: resumed full measured traffic (12000 B/min)
+        let mut buckets = Vec::new();
+        let mut expected_total_bytes = 0u64;
+        for m in 0..120i64 {
+            if (30..90).contains(&m) {
+                continue;
+            }
+            let (bytes, obs, exp, gaps) = if m < 20 {
+                (6_000, 12, 12, 0)
+            } else if m < 25 {
+                (0, 12, 12, 0)
+            } else if m < 30 {
+                (3_000, 6, 12, 1)
+            } else {
+                (12_000, 12, 12, 0)
+            };
+            expected_total_bytes += bytes;
+            buckets.push(BucketRecord {
+                outpost_instance_id: "outpost-1".into(),
+                endpoint_id: "ep1".into(),
+                protocol: "hysteria2".into(),
+                authorization_id: "authz-1".into(),
+                direction: Direction::Download,
+                counter_epoch: 1,
+                bucket_ts: start_ts + m * 60,
+                delta_bytes: bytes,
+                samples_observed: obs,
+                samples_expected: exp,
+                peak_rate_bps: bytes as f64 / 60.0,
+                gap_count: gaps,
+                reset_count: 0,
+                last_seq: (m + 1) as u64,
+            });
+        }
+        let to_ts = start_ts + 119 * 60;
+        store.ingest_remote_buckets(&buckets, to_ts).unwrap();
+
+        let res = store
+            .query_series(
+                &TelemetrySeriesQuery {
+                    resolution: Some(TelemetryResolution::Minute),
+                    from_ts: Some(start_ts),
+                    to_ts: Some(to_ts),
+                    max_points: Some(720),
+                    ..Default::default()
+                },
+                to_ts,
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(res["expected_buckets"].as_u64().unwrap(), 120);
+        assert_eq!(res["measured_buckets"].as_u64().unwrap(), 60);
+        assert_eq!(res["missing_buckets"].as_u64().unwrap(), 60);
+        assert_eq!(res["missing_intervals_count"].as_u64().unwrap(), 1);
+        let mi = res["missing_intervals"].as_array().unwrap();
+        assert_eq!(mi.len(), 1);
+        assert_eq!(mi[0]["from_ts"].as_i64().unwrap(), start_ts + 30 * 60);
+        assert_eq!(mi[0]["to_ts"].as_i64().unwrap(), start_ts + 89 * 60);
+        assert_eq!(mi[0]["missing_buckets"].as_u64().unwrap(), 60);
+
+        let pts = res["points"].as_array().unwrap();
+        // Explicit null gap-breaker sentinel MUST appear at start_ts + 30*60
+        let gap_pt = pts
+            .iter()
+            .find(|p| p["quality"] == "missing")
+            .expect("explicit missing gap-breaker point must be emitted");
+        assert_eq!(gap_pt["ts"].as_i64().unwrap(), start_ts + 30 * 60);
+        assert!(gap_pt["download_bps"].is_null());
+        assert!(gap_pt["upload_bps"].is_null());
+        assert_eq!(gap_pt["observed_fraction"].as_f64().unwrap(), 0.0);
+
+        // True zero traffic bucket MUST remain measured with 0.0 bps (NOT null, NOT missing!)
+        let zero_pt = pts
+            .iter()
+            .find(|p| p["ts"].as_i64() == Some(start_ts + 22 * 60))
+            .unwrap();
+        assert_eq!(zero_pt["quality"], "measured");
+        assert_eq!(zero_pt["download_bps"].as_f64().unwrap(), 0.0);
+        assert_eq!(zero_pt["observed_fraction"].as_f64().unwrap(), 1.0);
+
+        // Partial bucket MUST keep its real measured bytes & rate AND observed_fraction = 0.5!
+        let partial_pt = pts
+            .iter()
+            .find(|p| p["ts"].as_i64() == Some(start_ts + 27 * 60))
+            .unwrap();
+        assert_eq!(partial_pt["quality"], "partial");
+        assert_eq!(partial_pt["download_bytes"].as_u64().unwrap(), 3_000);
+        assert_eq!(partial_pt["download_bps"].as_f64().unwrap(), 50.0);
+        assert_eq!(partial_pt["observed_fraction"].as_f64().unwrap(), 0.5);
+
+        // Exact byte conservation across all non-null points
+        let sum_bytes: u64 = pts
+            .iter()
+            .filter_map(|p| p["download_bytes"].as_u64())
+            .sum();
+        assert_eq!(sum_bytes, expected_total_bytes);
     }
 }

@@ -703,6 +703,8 @@ fn delivery_v1_ephemeral_binding_replay_and_secret_hygiene() {
         supports_import: true,
         supports_mode_change: true,
         supports_managed_export: true,
+        supported_clients: Some(vec!["clash".into()]),
+        pilot_pairing: None,
     });
     let encoded = serde_json::to_value(&with_delivery).unwrap();
     let decoded: CapabilitiesResult = serde_json::from_value(encoded).unwrap();
