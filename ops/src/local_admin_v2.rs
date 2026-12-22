@@ -653,9 +653,33 @@ pub struct LiveFlowCapabilities {
     pub protocols: Vec<String>,
     pub in_memory_only: bool,
     pub includes_direct_traffic: bool,
+    #[serde(default)]
+    pub geoip_mmdb_loaded: bool,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GeoPoint {
+    pub label: String,
+    pub lat: f64,
+    pub lon: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country_code: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveFlowTargetGeo {
+    pub country_code: String,
+    pub country_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub city: Option<String>,
+    pub lat: f64,
+    pub lon: f64,
+    pub source: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LiveFlowEvent {
     pub seq: u64,
@@ -670,6 +694,8 @@ pub struct LiveFlowEvent {
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_geo: Option<LiveFlowTargetGeo>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -681,7 +707,7 @@ pub struct LiveFlowAuthOnline {
     pub online_count: u64,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LiveFlowSnapshot {
     pub mode: LiveFlowMode,
@@ -777,6 +803,8 @@ pub struct CapabilitiesResult {
     pub live_flows: Option<LiveFlowCapabilities>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_routing: Option<ClientRoutingCapabilities>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geo_location: Option<GeoPoint>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
