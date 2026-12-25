@@ -2,6 +2,9 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+#[cfg(feature = "native-pairing")]
+pub mod native_pairing;
+
 pub const VERSION: u8 = 1;
 pub const INVITATION_TTL_SECS: u64 = 600;
 pub const DEFAULT_LEASE_SECS: u64 = 259_200;
