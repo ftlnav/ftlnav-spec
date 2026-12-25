@@ -130,6 +130,8 @@ pub enum Method {
     SubscriptionDeliveryReveal,
     #[serde(rename = "subscription.delivery.export")]
     SubscriptionDeliveryExport,
+    #[serde(rename = "pilot.pairing.list")]
+    PilotPairingList,
 }
 
 impl Method {
@@ -175,6 +177,7 @@ impl Method {
             Self::TelemetryLiveFlowsConfigure => "telemetry.live_flows.configure",
             Self::SubscriptionDeliveryReveal => "subscription.delivery.reveal",
             Self::SubscriptionDeliveryExport => "subscription.delivery.export",
+            Self::PilotPairingList => "pilot.pairing.list",
         }
     }
 }
@@ -215,6 +218,16 @@ pub enum Action {
     SubscriptionDeliveryImport,
     #[serde(rename = "subscription.delivery.mode")]
     SubscriptionDeliveryMode,
+    #[serde(rename = "pilot.pairing.issue")]
+    PilotPairingIssue,
+    #[serde(rename = "pilot.pairing.approve")]
+    PilotPairingApprove,
+    #[serde(rename = "pilot.pairing.cancel")]
+    PilotPairingCancel,
+    #[serde(rename = "pilot.device.reapprove")]
+    PilotDeviceReapprove,
+    #[serde(rename = "pilot.device.revoke")]
+    PilotDeviceRevoke,
     #[serde(rename = "routing.set_default")]
     RoutingSetDefault,
     #[serde(rename = "rules.refresh")]
@@ -277,6 +290,11 @@ impl Action {
             Self::SubscriptionExport => "subscription.export",
             Self::SubscriptionDeliveryImport => "subscription.delivery.import",
             Self::SubscriptionDeliveryMode => "subscription.delivery.mode",
+            Self::PilotPairingIssue => "pilot.pairing.issue",
+            Self::PilotPairingApprove => "pilot.pairing.approve",
+            Self::PilotPairingCancel => "pilot.pairing.cancel",
+            Self::PilotDeviceReapprove => "pilot.device.reapprove",
+            Self::PilotDeviceRevoke => "pilot.device.revoke",
             Self::RoutingSetDefault => "routing.set_default",
             Self::RulesRefresh => "rules.refresh",
             Self::RulesStage => "rules.stage",
@@ -319,6 +337,11 @@ impl Action {
             Self::SubscriptionExport,
             Self::SubscriptionDeliveryImport,
             Self::SubscriptionDeliveryMode,
+            Self::PilotPairingIssue,
+            Self::PilotPairingApprove,
+            Self::PilotPairingCancel,
+            Self::PilotDeviceReapprove,
+            Self::PilotDeviceRevoke,
             Self::RoutingSetDefault,
             Self::RulesRefresh,
             Self::RulesStage,
@@ -360,6 +383,9 @@ impl Action {
                 | Self::SubscriptionRotateUrl
                 | Self::SubscriptionRotateCredentials
                 | Self::SubscriptionDeliveryMode
+                | Self::PilotPairingApprove
+                | Self::PilotDeviceReapprove
+                | Self::PilotDeviceRevoke
                 | Self::RulesActivate
                 | Self::RulesRollback
                 | Self::FederationApprove
@@ -382,6 +408,7 @@ impl Action {
                 | Self::SubscriptionRotateUrl
                 | Self::SubscriptionExport
                 | Self::FederationInvite
+                | Self::PilotPairingIssue
         )
     }
 }
@@ -585,6 +612,14 @@ pub struct PilotPairingCapabilities {
     pub uri_scheme: String,
     pub max_bytes: usize,
     pub ttl_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_verify_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_key_fingerprint: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
