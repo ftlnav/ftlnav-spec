@@ -290,6 +290,179 @@ impl ErrorFrame {
     }
 }
 
+/// Canonical editable Service Probe entry synced across Hub, Console, Desktop Pilot, and Android Pilot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceProbeEntry {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_key: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+pub const MAX_SERVICE_PROBES: usize = 64;
+
+/// Built-in 13 FlClash-parity service connectivity probes (Google, GitHub, YouTube, ChatGPT,
+/// Claude, Gemini, Netflix, Disney+, Prime Video, Spotify, TikTok, Discord, Bilibili).
+pub fn default_service_probes() -> Vec<ServiceProbeEntry> {
+    vec![
+        ServiceProbeEntry {
+            id: "google".into(),
+            name: "Google".into(),
+            url: "https://www.gstatic.com/generate_204".into(),
+            icon_key: Some("google".into()),
+            pinned: true,
+            enabled: true,
+        },
+        ServiceProbeEntry {
+            id: "github".into(),
+            name: "GitHub".into(),
+            url: "https://github.com/favicon.ico".into(),
+            icon_key: Some("github".into()),
+            pinned: true,
+            enabled: true,
+        },
+        ServiceProbeEntry {
+            id: "youtube".into(),
+            name: "YouTube".into(),
+            url: "https://www.youtube.com/generate_204".into(),
+            icon_key: Some("youtube".into()),
+            pinned: true,
+            enabled: true,
+        },
+        ServiceProbeEntry {
+            id: "chatgpt".into(),
+            name: "ChatGPT".into(),
+            url: "https://chatgpt.com/cdn-cgi/trace".into(),
+            icon_key: Some("chatgpt".into()),
+            pinned: false,
+            enabled: true,
+        },
+        ServiceProbeEntry {
+            id: "claude".into(),
+            name: "Claude".into(),
+            url: "https://claude.ai/".into(),
+            icon_key: Some("claude".into()),
+            pinned: false,
+            enabled: true,
+        },
+        ServiceProbeEntry {
+            id: "gemini".into(),
+            name: "Gemini".into(),
+            url: "https://gemini.google.com/".into(),
+            icon_key: Some("gemini".into()),
+            pinned: false,
+            enabled: true,
+        },
+        ServiceProbeEntry {
+            id: "netflix".into(),
+            name: "Netflix".into(),
+            url: "https://www.netflix.com/".into(),
+            icon_key: Some("netflix".into()),
+            pinned: false,
+            enabled: true,
+        },
+        ServiceProbeEntry {
+            id: "disney".into(),
+            name: "Disney+".into(),
+            url: "https://www.disneyplus.com/".into(),
+            icon_key: Some("disney".into()),
+            pinned: false,
+            enabled: true,
+        },
+        ServiceProbeEntry {
+            id: "prime-video".into(),
+            name: "Prime Video".into(),
+            url: "https://www.primevideo.com/".into(),
+            icon_key: Some("prime".into()),
+            pinned: false,
+            enabled: true,
+        },
+        ServiceProbeEntry {
+            id: "spotify".into(),
+            name: "Spotify".into(),
+            url: "https://open.spotify.com/".into(),
+            icon_key: Some("spotify".into()),
+            pinned: false,
+            enabled: true,
+        },
+        ServiceProbeEntry {
+            id: "tiktok".into(),
+            name: "TikTok".into(),
+            url: "https://www.tiktok.com/".into(),
+            icon_key: Some("tiktok".into()),
+            pinned: false,
+            enabled: true,
+        },
+        ServiceProbeEntry {
+            id: "discord".into(),
+            name: "Discord".into(),
+            url: "https://discord.com/api/v10/gateway".into(),
+            icon_key: Some("discord".into()),
+            pinned: false,
+            enabled: true,
+        },
+        ServiceProbeEntry {
+            id: "bilibili".into(),
+            name: "Bilibili".into(),
+            url: "https://api.bilibili.com/x/web-interface/nav".into(),
+            icon_key: Some("bilibili".into()),
+            pinned: false,
+            enabled: true,
+        },
+    ]
+}
+
+pub fn validate_service_probes(
+    entries: &[ServiceProbeEntry],
+) -> Result<(), NativePairingErrorCode> {
+    if entries.len() > MAX_SERVICE_PROBES {
+        return Err(NativePairingErrorCode::InvalidRequest);
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for entry in entries {
+        let id = entry.id.trim();
+        let name = entry.name.trim();
+        let url = entry.url.trim();
+        if id.is_empty()
+            || id.len() > 64
+            || name.is_empty()
+            || name.len() > 64
+            || url.len() > 512
+            || !(url.starts_with("https://") || url.starts_with("http://127.0.0.1"))
+            || !seen.insert(id.to_string())
+        {
+            return Err(NativePairingErrorCode::InvalidRequest);
+        }
+    }
+    Ok(())
+}
+
+/// Authenticated device request to push an updated service probe catalog to the paired Hub
+/// so all paired Desktop and Android Pilot devices stay synchronized.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceProbesSyncRequest {
+    pub version: u8,
+    pub frame_type: String,
+    pub hub_id: Uuid,
+    pub device_id: Uuid,
+    pub session_id: Uuid,
+    pub issued_at: i64,
+    pub nonce: String,
+    pub service_probes: Vec<ServiceProbeEntry>,
+    pub signature: String,
+}
+
 /// HTTP response envelope for `POST /native/v1/config`.
 ///
 /// The inner `revision` is a pure frozen `native-pairing-v1` `RevisionFrame` verified with the
@@ -305,6 +478,10 @@ pub struct ConfigFetchResponse {
     pub group_naming_preset: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subscription_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub service_probes: Vec<ServiceProbeEntry>,
+    #[serde(default)]
+    pub service_probes_revision: u64,
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {

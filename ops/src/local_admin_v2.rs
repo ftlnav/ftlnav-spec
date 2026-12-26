@@ -132,6 +132,8 @@ pub enum Method {
     SubscriptionDeliveryExport,
     #[serde(rename = "pilot.pairing.list")]
     PilotPairingList,
+    #[serde(rename = "service_probes.get")]
+    ServiceProbesGet,
 }
 
 impl Method {
@@ -178,6 +180,7 @@ impl Method {
             Self::SubscriptionDeliveryReveal => "subscription.delivery.reveal",
             Self::SubscriptionDeliveryExport => "subscription.delivery.export",
             Self::PilotPairingList => "pilot.pairing.list",
+            Self::ServiceProbesGet => "service_probes.get",
         }
     }
 }
@@ -228,6 +231,8 @@ pub enum Action {
     PilotDeviceReapprove,
     #[serde(rename = "pilot.device.revoke")]
     PilotDeviceRevoke,
+    #[serde(rename = "service_probes.set")]
+    ServiceProbesSet,
     #[serde(rename = "routing.set_default")]
     RoutingSetDefault,
     #[serde(rename = "rules.refresh")]
@@ -295,6 +300,7 @@ impl Action {
             Self::PilotPairingCancel => "pilot.pairing.cancel",
             Self::PilotDeviceReapprove => "pilot.device.reapprove",
             Self::PilotDeviceRevoke => "pilot.device.revoke",
+            Self::ServiceProbesSet => "service_probes.set",
             Self::RoutingSetDefault => "routing.set_default",
             Self::RulesRefresh => "rules.refresh",
             Self::RulesStage => "rules.stage",
@@ -342,6 +348,7 @@ impl Action {
             Self::PilotPairingCancel,
             Self::PilotDeviceReapprove,
             Self::PilotDeviceRevoke,
+            Self::ServiceProbesSet,
             Self::RoutingSetDefault,
             Self::RulesRefresh,
             Self::RulesStage,
