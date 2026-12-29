@@ -231,6 +231,8 @@ pub enum Action {
     PilotDeviceReapprove,
     #[serde(rename = "pilot.device.revoke")]
     PilotDeviceRevoke,
+    #[serde(rename = "pilot.device.set_capabilities")]
+    PilotDeviceSetCapabilities,
     #[serde(rename = "service_probes.set")]
     ServiceProbesSet,
     #[serde(rename = "routing.set_default")]
@@ -300,6 +302,7 @@ impl Action {
             Self::PilotPairingCancel => "pilot.pairing.cancel",
             Self::PilotDeviceReapprove => "pilot.device.reapprove",
             Self::PilotDeviceRevoke => "pilot.device.revoke",
+            Self::PilotDeviceSetCapabilities => "pilot.device.set_capabilities",
             Self::ServiceProbesSet => "service_probes.set",
             Self::RoutingSetDefault => "routing.set_default",
             Self::RulesRefresh => "rules.refresh",
@@ -348,6 +351,7 @@ impl Action {
             Self::PilotPairingCancel,
             Self::PilotDeviceReapprove,
             Self::PilotDeviceRevoke,
+            Self::PilotDeviceSetCapabilities,
             Self::ServiceProbesSet,
             Self::RoutingSetDefault,
             Self::RulesRefresh,
@@ -393,6 +397,7 @@ impl Action {
                 | Self::PilotPairingApprove
                 | Self::PilotDeviceReapprove
                 | Self::PilotDeviceRevoke
+                | Self::PilotDeviceSetCapabilities
                 | Self::RulesActivate
                 | Self::RulesRollback
                 | Self::FederationApprove
