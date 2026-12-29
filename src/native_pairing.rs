@@ -28,9 +28,27 @@ pub const SESSION_PATH: &str = "/native/v1/session";
 pub const CONFIG_PATH: &str = "/native/v1/config";
 pub const REPORT_PATH: &str = "/native/v1/report";
 pub const SERVICE_PROBES_PATH: &str = "/native/v1/service-probes";
+pub const PILOT_PREFS_PATH: &str = "/native/v1/pilot-prefs";
 pub const FLEET_SNAPSHOT_PATH: &str = "/native/v1/fleet/snapshot";
 pub const FLEET_EXPLAIN_PATH: &str = "/native/v1/fleet/routing-explain";
+pub const FLEET_OPERATE_PLAN_PATH: &str = "/native/v1/fleet/operate/plan";
+pub const FLEET_OPERATE_COMMIT_PATH: &str = "/native/v1/fleet/operate/commit";
 pub const MAX_FLEET_OBSERVE_TTL_SECS: i64 = 30 * 86_400;
+pub const MAX_FLEET_OPERATE_TTL_SECS: i64 = 7 * 86_400;
+
+/// Strict allowlist of audited actions permitted via Fleet Commander Level 2 (`fleet.operate`).
+/// VPS bootstrap, break-glass recovery, vault key changes, and certificate private key
+/// operations are intentionally excluded and MUST remain on server CLI / local Console.
+pub const FLEET_OPERATE_ALLOWED_ACTIONS: &[&str] = &[
+    "device.create",
+    "device.set_enabled",
+    "device.revoke",
+    "subscription.edit",
+    "subscription.rotate_url",
+    "subscription.transition",
+    "routing.set_default",
+    "pilot.device.reapprove",
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -511,6 +529,104 @@ pub struct FleetRoutingExplainRequest {
     pub signature: String,
 }
 
+/// Synced Pilot client preferences (009-I): Bento magnet layout, custom rule overrides,
+/// and UI appearance shared across all paired Desktop & Android devices for this Hub.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PilotSyncedPrefs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dashboard_layout: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_cards: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_rule_overrides: Vec<String>,
+}
+
+pub fn validate_pilot_synced_prefs(prefs: &PilotSyncedPrefs) -> Result<(), NativePairingErrorCode> {
+    if let Some(layout) = &prefs.dashboard_layout {
+        if layout.len() > 32 || layout.iter().any(|s| s.is_empty() || s.len() > 48) {
+            return Err(NativePairingErrorCode::InvalidRequest);
+        }
+    }
+    if prefs.hidden_cards.len() > 32
+        || prefs.hidden_cards.iter().any(|s| s.is_empty() || s.len() > 48)
+    {
+        return Err(NativePairingErrorCode::InvalidRequest);
+    }
+    if prefs.custom_rule_overrides.len() > 256
+        || prefs
+            .custom_rule_overrides
+            .iter()
+            .any(|s| s.trim().is_empty() || s.len() > 200 || s.contains('\n') || s.contains('\r'))
+    {
+        return Err(NativePairingErrorCode::InvalidRequest);
+    }
+    Ok(())
+}
+
+/// Authenticated device request to pull (`op = "get"`) or push (`op = "set"`) Pilot synced preferences.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PilotPrefsSyncRequest {
+    pub version: u8,
+    pub frame_type: String,
+    pub hub_id: Uuid,
+    pub device_id: Uuid,
+    pub session_id: Uuid,
+    pub issued_at: i64,
+    pub nonce: String,
+    pub op: String, // "get" | "set"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefs: Option<PilotSyncedPrefs>,
+    pub signature: String,
+}
+
+/// Authenticated device request to create an audited two-phase `OperationsPlan`
+/// under Fleet Commander Level 2 (`fleet.operate`, `010-CMD`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FleetOperatePlanRequest {
+    pub version: u8,
+    pub frame_type: String,
+    pub hub_id: Uuid,
+    pub device_id: Uuid,
+    pub session_id: Uuid,
+    pub issued_at: i64,
+    pub nonce: String,
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_id: Option<String>,
+    #[serde(default)]
+    pub payload: Value,
+    pub signature: String,
+}
+
+/// Authenticated device request to commit a previously created `OperationsPlan`
+/// under Fleet Commander Level 2 (`fleet.operate`, `010-CMD`) after local OS/biometric confirmation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FleetOperateCommitRequest {
+    pub version: u8,
+    pub frame_type: String,
+    pub hub_id: Uuid,
+    pub device_id: Uuid,
+    pub session_id: Uuid,
+    pub issued_at: i64,
+    pub nonce: String,
+    pub plan_id: String,
+    #[serde(default)]
+    pub confirm_high_risk: bool,
+    #[serde(default)]
+    pub biometric_attested: bool,
+    pub signature: String,
+}
+
 /// HTTP response envelope for `POST /native/v1/config`.
 ///
 /// The inner `revision` is a pure frozen `native-pairing-v1` `RevisionFrame` verified with the
@@ -534,6 +650,10 @@ pub struct ConfigFetchResponse {
     pub fleet_observe_authorized: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fleet_observe_expires_at: Option<i64>,
+    #[serde(default)]
+    pub fleet_operate_authorized: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fleet_operate_expires_at: Option<i64>,
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
