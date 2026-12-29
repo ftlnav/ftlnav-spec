@@ -27,6 +27,10 @@ pub const PAIR_FINISH_PATH: &str = "/native/v1/pair/finish";
 pub const SESSION_PATH: &str = "/native/v1/session";
 pub const CONFIG_PATH: &str = "/native/v1/config";
 pub const REPORT_PATH: &str = "/native/v1/report";
+pub const SERVICE_PROBES_PATH: &str = "/native/v1/service-probes";
+pub const FLEET_SNAPSHOT_PATH: &str = "/native/v1/fleet/snapshot";
+pub const FLEET_EXPLAIN_PATH: &str = "/native/v1/fleet/routing-explain";
+pub const MAX_FLEET_OBSERVE_TTL_SECS: i64 = 30 * 86_400;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -463,6 +467,50 @@ pub struct ServiceProbesSyncRequest {
     pub signature: String,
 }
 
+/// Authenticated device request to read a sanitized read-only Fleet Commander Level 1
+/// (`fleet.observe`) snapshot from the paired Hub (`010-CMD`).
+///
+/// Strictly rejected with `403 Forbidden` unless the Owner explicitly granted
+/// `fleet.observe` capability to this specific `device_id` on the Hub.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FleetObserveSnapshotRequest {
+    pub version: u8,
+    pub frame_type: String,
+    pub hub_id: Uuid,
+    pub device_id: Uuid,
+    pub session_id: Uuid,
+    pub issued_at: i64,
+    pub nonce: String,
+    #[serde(default = "default_fleet_window")]
+    pub window: String,
+    pub signature: String,
+}
+
+fn default_fleet_window() -> String {
+    "24h".to_string()
+}
+
+/// Authenticated device request to invoke Hub's authoritative read-only Routing Explain
+/// evaluator under Fleet Commander Level 1 (`fleet.observe`, `010-CMD`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FleetRoutingExplainRequest {
+    pub version: u8,
+    pub frame_type: String,
+    pub hub_id: Uuid,
+    pub device_id: Uuid,
+    pub session_id: Uuid,
+    pub issued_at: i64,
+    pub nonce: String,
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_id: Option<Uuid>,
+    pub signature: String,
+}
+
 /// HTTP response envelope for `POST /native/v1/config`.
 ///
 /// The inner `revision` is a pure frozen `native-pairing-v1` `RevisionFrame` verified with the
@@ -482,6 +530,10 @@ pub struct ConfigFetchResponse {
     pub service_probes: Vec<ServiceProbeEntry>,
     #[serde(default)]
     pub service_probes_revision: u64,
+    #[serde(default)]
+    pub fleet_observe_authorized: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fleet_observe_expires_at: Option<i64>,
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
